@@ -1,0 +1,16 @@
+build/
+.vscode/
+.settings/
+*.elf
+*.map
+*.bin
+*.hex
+*.o
+*.d
+CMakeCache.txt
+cmake_install.cmake
+compile_commands.json
+.ninja_*
+.mxproject
+.clangd
+*.user
