@@ -22,7 +22,7 @@
 #include "usbd_cdc_if.h"
 
 /* USER CODE BEGIN INCLUDE */
-
+#include "usb_serial.h" // Hook into custom USB ring-buffer driver
 /* USER CODE END INCLUDE */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -220,7 +220,7 @@ static int8_t CDC_Control_FS(uint8_t cmd, uint8_t* pbuf, uint16_t length)
   /* 6      | bDataBits  |   1   | Number Data bits (5, 6, 7, 8 or 16).          */
   /*******************************************************************************/
     case CDC_SET_LINE_CODING:
-
+    /* usb_serial doesn't currently use baud rate, but we could add it */
     break;
 
     case CDC_GET_LINE_CODING:
@@ -261,6 +261,12 @@ static int8_t CDC_Control_FS(uint8_t cmd, uint8_t* pbuf, uint16_t length)
 static int8_t CDC_Receive_FS(uint8_t* Buf, uint32_t *Len)
 {
   /* USER CODE BEGIN 6 */
+  /*
+   * Process the received data by handing it off to our custom driver's 
+   * RX ring buffer before re-arming the USB endpoint for more data.
+   */
+  usb_serial_rx_callback(Buf, *Len);
+  
   USBD_CDC_SetRxBuffer(&hUsbDeviceFS, &Buf[0]);
   USBD_CDC_ReceivePacket(&hUsbDeviceFS);
   return (USBD_OK);
@@ -311,6 +317,13 @@ static int8_t CDC_TransmitCplt_FS(uint8_t *Buf, uint32_t *Len, uint8_t epnum)
   UNUSED(Buf);
   UNUSED(Len);
   UNUSED(epnum);
+  
+  /* 
+   * Inform custom driver that the last physical USB transmission is 
+   * complete. This allows the driver to send the next chunk of data 
+   * from its TX ring buffer.
+   */
+  usb_serial_tx_complete_callback();
   /* USER CODE END 13 */
   return result;
 }

@@ -23,7 +23,7 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-
+#include "usb_serial.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -109,7 +109,8 @@ int main(void)
   MX_CAN1_Init();
   MX_UART4_Init();
   /* USER CODE BEGIN 2 */
-
+  usb_serial_init();
+  MX_USB_DEVICE_Init();
   /* USER CODE END 2 */
 
   /* Init scheduler */
@@ -377,12 +378,22 @@ static void MX_GPIO_Init(void)
 void StartDefaultTask(void *argument)
 {
   /* init code for USB_DEVICE */
-  MX_USB_DEVICE_Init();
+
   /* USER CODE BEGIN 5 */
+  const char *msg = "\r\n--- USB CDC Verified ---\r\nEcho mode active. Type something:\r\n";
+  usb_serial_write((uint8_t*)msg, strlen(msg));
+  
+  uint8_t rx_byte;
   /* Infinite loop */
   for(;;)
   {
-    osDelay(1);
+    /* Echo loop: Read from USB and write back */
+    while (usb_serial_read(&rx_byte) == 0) {
+        usb_serial_write(&rx_byte, 1);
+    }
+    
+    HAL_GPIO_TogglePin(GPIOC, GPIO_PIN_1); // Heartbeat LED
+    osDelay(10);
   }
   /* USER CODE END 5 */
 }
