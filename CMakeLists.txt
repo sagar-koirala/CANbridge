@@ -47,6 +47,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user sources here
     App/usb_serial.c
     App/util_ringbuffer.c
+    App/can_driver.c
 )
 
 # Add include paths

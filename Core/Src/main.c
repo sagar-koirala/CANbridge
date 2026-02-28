@@ -24,6 +24,9 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "usb_serial.h"
+#include "can_driver.h"
+#include <stdio.h>
+#include <string.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -52,7 +55,7 @@ DMA_HandleTypeDef hdma_uart4_tx;
 osThreadId_t defaultTaskHandle;
 const osThreadAttr_t defaultTask_attributes = {
   .name = "defaultTask",
-  .stack_size = 128 * 4,
+  .stack_size = 256 * 4,
   .priority = (osPriority_t) osPriorityNormal,
 };
 /* USER CODE BEGIN PV */
@@ -380,20 +383,35 @@ void StartDefaultTask(void *argument)
   /* init code for USB_DEVICE */
 
   /* USER CODE BEGIN 5 */
-  const char *msg = "\r\n--- USB CDC Verified ---\r\nEcho mode active. Type something:\r\n";
+  /* Initialize software-side CAN resources */
+  can_driver_init();
+  /* Activate CAN hardware */
+  can_driver_start();
+  
+  const char *msg = "\r\n--- CAN Driver Verified ---\r\nMonitoring CAN 250k...\r\n";
   usb_serial_write((uint8_t*)msg, strlen(msg));
   
-  uint8_t rx_byte;
+  can_frame_t rx_frame;
+  char log_buf[128];
+  
   /* Infinite loop */
   for(;;)
   {
-    /* Echo loop: Read from USB and write back */
-    while (usb_serial_read(&rx_byte) == 0) {
-        usb_serial_write(&rx_byte, 1);
+    /* Bridge CAN RX to USB */
+    if (can_driver_read(&rx_frame) == 0) {
+        int len = snprintf(log_buf, sizeof(log_buf), "CAN RX: ID=0x%03lX DLC=%d DATA=", 
+                          rx_frame.id, rx_frame.dlc);
+        usb_serial_write((uint8_t*)log_buf, len);
+        
+        for (int i = 0; i < rx_frame.dlc; i++) {
+            len = snprintf(log_buf, sizeof(log_buf), "%02X ", rx_frame.data[i]);
+            usb_serial_write((uint8_t*)log_buf, len);
+        }
+        usb_serial_write((uint8_t*)"\r\n", 2);
     }
     
     HAL_GPIO_TogglePin(GPIOC, GPIO_PIN_1); // Heartbeat LED
-    osDelay(10);
+    osDelay(1);
   }
   /* USER CODE END 5 */
 }
