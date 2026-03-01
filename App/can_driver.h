@@ -1,6 +1,6 @@
 /**
  * @file can_driver.h
- * @brief STM32 bxCAN hardware abstraction layer with asynchronous RX queue.
+ * @brief STM32 bxCAN HAL wrapper with FreeRTOS queue integration.
  * @author sagar-koirala
  */
 
@@ -12,7 +12,31 @@
 #include <stdint.h>
 
 /**
- * @brief Unified CAN frame structure for driver and application layers.
+ * @brief CAN Bitrate enumeration
+ */
+typedef enum {
+    CAN_BITRATE_10K = 0,    /*!< 10 kbit/s */
+    CAN_BITRATE_20K = 1,    /*!< 20 kbit/s */
+    CAN_BITRATE_50K = 2,    /*!< 50 kbit/s */
+    CAN_BITRATE_100K = 3,   /*!< 100 kbit/s */
+    CAN_BITRATE_125K = 4,   /*!< 125 kbit/s */
+    CAN_BITRATE_250K = 5,   /*!< 250 kbit/s */
+    CAN_BITRATE_500K = 6,   /*!< 500 kbit/s */
+    CAN_BITRATE_800K = 7,   /*!< 800 kbit/s */
+    CAN_BITRATE_1000K = 8   /*!< 1 Mbit/s */
+} can_bitrate_t;
+
+/**
+ * @brief CAN Operating Mode enumeration
+ */
+typedef enum {
+    CAN_OPMODE_NORMAL,      /*!< Standard CAN communication */
+    CAN_OPMODE_LISTEN_ONLY, /*!< Silent mode (Monitor only) */
+    CAN_OPMODE_LOOPBACK     /*!< Internal loopback for testing */
+} can_mode_t;
+
+/**
+ * @brief Unified CAN frame structure
  */
 typedef struct {
     uint32_t id;            /*!< Standard or Extended identifier */
@@ -20,30 +44,44 @@ typedef struct {
     bool is_rtr;            /*!< True if frame is a Remote Transmission Request */
     uint8_t dlc;            /*!< Data Length Code (0-8) */
     uint8_t data[8];        /*!< Payload data bytes */
-    uint32_t timestamp;     /*!< Hardware or HAL tick timestamp at reception */
-} can_frame_t;
+    uint32_t timestamp;     /*!< System tick at time of reception */
+    } can_frame_t;
 
-/**
- * @brief Initialize software resources and configure hardware acceptance filters.
- * @return 0 on success, -1 on configuration error.
+    /**
+    * @brief Initialize software resources (queues) and hardware filters.
+ * @return 0 on success, -1 on failure.
  */
 int can_driver_init(void);
 
 /**
+ * @brief Configure CAN bitrate and mode using the timing calculation engine.
+ * @param bitrate Target bitrate enum.
+ * @param mode Normal, Listen-Only, or Loopback.
+ * @return 0 on success, -1 if configuration failed.
+ */
+int can_driver_configure(can_bitrate_t bitrate, can_mode_t mode);
+
+/**
  * @brief Start the CAN peripheral and enable reception interrupts.
- * @return 0 on success, -1 on HAL error.
+ * @return 0 on success, -1 if HAL error occurred.
  */
 int can_driver_start(void);
 
 /**
  * @brief Stop the CAN peripheral and disable interrupts.
- * @return 0 on success, -1 on HAL error.
+ * @return 0 on success, -1 if HAL error occurred.
  */
 int can_driver_stop(void);
 
 /**
- * @brief Pop a received frame from the internal asynchronous RX queue.
- * @param frame Pointer to structure where frame data will be copied.
+ * @brief Check if the CAN peripheral is currently active.
+ * @return true if started, false if stopped.
+ */
+bool can_driver_is_started(void);
+
+/**
+ * @brief Pop a received frame from the internal RX queue.
+ * @param frame Pointer to target structure where frame data will be copied.
  * @return 0 if a frame was read, -1 if the queue is empty.
  */
 int can_driver_read(can_frame_t *frame);

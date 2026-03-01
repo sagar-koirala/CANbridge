@@ -1,46 +1,37 @@
 /**
  * @file can_driver.c
- * @brief STM32 bxCAN driver implementation with FreeRTOS queue buffering.
- * 
- * This module wraps the STM32 HAL CAN interface to provide an asynchronous, 
- * queue-based reception mechanism. It decouples high-frequency CAN interrupts
- * from application-level processing.
- * 
+ * @brief STM32 bxCAN HAL wrapper with FreeRTOS queue integration
  * @author sagar-koirala
  */
 
 #include "can_driver.h"
+#include "can_timing.h"
 #include "FreeRTOS.h"
 #include "queue.h"
 
-/* Handle for the global CAN peripheral instance */
 extern CAN_HandleTypeDef hcan1;
 
-/* 
- * Asynchronous RX Buffer
- * Buffers received frames until the application layer is ready to process them.
- */
+static bool can_started = false;
+static can_mode_t current_mode = CAN_OPMODE_NORMAL;
+
 #define CAN_RX_QUEUE_LEN 32
 static QueueHandle_t can_rx_queue;
 static StaticQueue_t can_rx_queue_struct;
 static uint8_t can_rx_queue_mem[CAN_RX_QUEUE_LEN * sizeof(can_frame_t)];
 
 /**
- * @brief Initialize software resources and hardware acceptance filters.
- * 
- * Creates the internal RX queue and configures the bxCAN filter banks to 
- * accept all incoming traffic into FIFO 0.
+ * @brief Initialize software resources and filters
+ * @return 0 on success, -1 on failure
  */
 int can_driver_init(void)
 {
-    /* Create RX Queue using static allocation for reliability */
-    can_rx_queue = xQueueCreateStatic(CAN_RX_QUEUE_LEN, sizeof(can_frame_t), 
-                                     can_rx_queue_mem, &can_rx_queue_struct);
+    /* Create the RX queue using static allocation if not already created */
+    if (can_rx_queue == NULL) {
+        can_rx_queue = xQueueCreateStatic(CAN_RX_QUEUE_LEN, sizeof(can_frame_t), 
+                                         can_rx_queue_mem, &can_rx_queue_struct);
+    }
 
-    /* 
-     * Configure global hardware filter to pass-through all messages.
-     * Scale: 32-bit (Standard + Extended), Mode: ID Mask (Match nothing = accept everything).
-     */
+    /* Configure hardware filters to accept all messages */
     CAN_FilterTypeDef filter;
     filter.FilterIdHigh = 0x0000;
     filter.FilterIdLow = 0x0000;
@@ -61,34 +52,107 @@ int can_driver_init(void)
 }
 
 /**
- * @brief Activate CAN notification and start the peripheral.
+ * @brief Combined bitrate and mode configuration
+ * @param bitrate Desired bitrate enum
+ * @param mode Normal, Listen-Only, or Loopback
+ * @return 0 on success, -1 on failure
+ */
+int can_driver_configure(can_bitrate_t bitrate, can_mode_t mode)
+{
+    if (can_started) return -1;
+    current_mode = mode;
+
+    /* Compute hardware register values for the target bitrate */
+    can_timing_config_t timing;
+    if (can_timing_compute(bitrate, HAL_RCC_GetPCLK1Freq(), &timing) != 0) {
+        return -1;
+    }
+
+    /* Reset hardware state */
+    HAL_CAN_DeInit(&hcan1);
+
+    hcan1.Instance = CAN1;
+    hcan1.Init.Prescaler = timing.prescaler;
+    hcan1.Init.TimeSeg1 = (timing.bs1 << CAN_BTR_TS1_Pos);
+    hcan1.Init.TimeSeg2 = (timing.bs2 << CAN_BTR_TS2_Pos);
+    hcan1.Init.SyncJumpWidth = (timing.sjw << CAN_BTR_SJW_Pos);
+    
+    /* Map operating mode to HAL defines */
+    if (current_mode == CAN_OPMODE_LISTEN_ONLY) {
+        hcan1.Init.Mode = CAN_MODE_SILENT;
+    } else if (current_mode == CAN_OPMODE_LOOPBACK) {
+        hcan1.Init.Mode = CAN_MODE_LOOPBACK;
+    } else {
+        hcan1.Init.Mode = CAN_MODE_NORMAL;
+    }
+
+    hcan1.Init.TimeTriggeredMode = DISABLE;
+    hcan1.Init.AutoBusOff = DISABLE;
+    hcan1.Init.AutoWakeUp = DISABLE;
+    hcan1.Init.AutoRetransmission = DISABLE;
+    hcan1.Init.ReceiveFifoLocked = DISABLE;
+    hcan1.Init.TransmitFifoPriority = DISABLE;
+
+    if (HAL_CAN_Init(&hcan1) != HAL_OK) {
+        return -1;
+    }
+
+    /* Re-initialize software filters */
+    return can_driver_init();
+}
+
+/**
+ * @brief Start CAN peripheral and enable interrupts
+ * @return 0 on success, -1 on failure
  */
 int can_driver_start(void)
 {
-    /* Enable RX message pending interrupt */
+    if (can_started) return 0;
+    
+    /* Activate RX FIFO pending notification */
     if (HAL_CAN_ActivateNotification(&hcan1, CAN_IT_RX_FIFO0_MSG_PENDING) != HAL_OK) {
         return -1;
     }
-
-    /* Start the physical CAN state machine */
+    
+    /* Start the hardware peripheral */
     if (HAL_CAN_Start(&hcan1) != HAL_OK) {
         return -1;
     }
-
+    
+    can_started = true;
     return 0;
 }
 
 /**
- * @brief Stop the CAN peripheral and deactivate notifications.
+ * @brief Stop CAN peripheral and disable interrupts
+ * @return 0 on success, -1 on failure
  */
 int can_driver_stop(void)
 {
+    if (!can_started) return 0;
+    
     HAL_CAN_DeactivateNotification(&hcan1, CAN_IT_RX_FIFO0_MSG_PENDING);
-    return (HAL_CAN_Stop(&hcan1) == HAL_OK) ? 0 : -1;
+    if (HAL_CAN_Stop(&hcan1) != HAL_OK) {
+        return -1;
+    }
+    
+    can_started = false;
+    return 0;
 }
 
 /**
- * @brief Read a buffered frame from the RX queue.
+ * @brief Check if the CAN peripheral is currently active
+ * @return true if started, false if stopped
+ */
+bool can_driver_is_started(void)
+{
+    return can_started;
+}
+
+/**
+ * @brief Read a frame from the asynchronous RX queue
+ * @param frame Pointer to target structure
+ * @return 0 on success, -1 if queue is empty
  */
 int can_driver_read(can_frame_t *frame)
 {
@@ -99,10 +163,8 @@ int can_driver_read(can_frame_t *frame)
 }
 
 /**
- * @brief HAL ISR Callback: Executed when a message is pending in FIFO 0.
- * 
- * Decodes the HAL message format into the unified can_frame_t and pushes 
- * it to the application-side RX queue.
+ * @brief HAL Callback: CAN RX FIFO 0 message pending
+ * @param hcan CAN handle
  */
 void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *hcan)
 {
@@ -110,22 +172,19 @@ void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *hcan)
         CAN_RxHeaderTypeDef rx_header;
         uint8_t rx_data[8];
 
-        /* Retrieve message from hardware FIFO */
+        /* Retrieve the message from the hardware FIFO */
         if (HAL_CAN_GetRxMessage(hcan, CAN_RX_FIFO0, &rx_header, rx_data) == HAL_OK) {
             can_frame_t frame;
             
-            /* Map HAL header to application-independent frame structure */
+            /* Fill the unified frame structure */
             frame.id = (rx_header.IDE == CAN_ID_EXT) ? rx_header.ExtId : rx_header.StdId;
             frame.is_extended = (rx_header.IDE == CAN_ID_EXT);
             frame.is_rtr = (rx_header.RTR == CAN_RTR_REMOTE);
             frame.dlc = rx_header.DLC;
             frame.timestamp = HAL_GetTick();
-            
-            for (int i = 0; i < 8; i++) {
-                frame.data[i] = rx_data[i];
-            }
+            for (int i = 0; i < 8; i++) frame.data[i] = rx_data[i];
 
-            /* Push to queue; non-blocking to prevent ISR stall */
+            /* Push to the asynchronous queue */
             if (can_rx_queue != NULL) {
                 BaseType_t xHigherPriorityTaskWoken = pdFALSE;
                 xQueueSendFromISR(can_rx_queue, &frame, &xHigherPriorityTaskWoken);
