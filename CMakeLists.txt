@@ -49,6 +49,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     App/util_ringbuffer.c
     App/can_driver.c
     App/can_timing.c
+    App/autobaud.c
 )
 
 # Add include paths

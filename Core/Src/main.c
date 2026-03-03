@@ -25,6 +25,7 @@
 /* USER CODE BEGIN Includes */
 #include "usb_serial.h"
 #include "can_driver.h"
+#include "autobaud.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -77,17 +78,7 @@ void StartDefaultTask(void *argument);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
-static can_bitrate_t freq_to_bitrate(uint32_t freq) {
-    if (freq <= 10000) return CAN_BITRATE_10K;
-    if (freq <= 20000) return CAN_BITRATE_20K;
-    if (freq <= 50000) return CAN_BITRATE_50K;
-    if (freq <= 100000) return CAN_BITRATE_100K;
-    if (freq <= 125000) return CAN_BITRATE_125K;
-    if (freq <= 250000) return CAN_BITRATE_250K;
-    if (freq <= 500000) return CAN_BITRATE_500K;
-    if (freq <= 800000) return CAN_BITRATE_800K;
-    return CAN_BITRATE_1000K;
-}
+
 /* USER CODE END 0 */
 
 /**
@@ -388,51 +379,19 @@ void StartDefaultTask(void *argument)
   /* init code for USB_DEVICE */
 
   /* USER CODE BEGIN 5 */
+  /* Initialize software resources */
   can_driver_init();
-  can_driver_configure(CAN_BITRATE_250K, CAN_OPMODE_NORMAL);
-  can_driver_start();
   
-  const char *welcome = "\r\n--- Interactive CAN Timing Test ---\r\n"
-                        "Usage: <freq> <mode>\r\n"
-                        "Example: 125000 1 (125k, Silent)\r\n"
-                        "Modes: 0=Normal, 1=Silent, 2=Loopback\r\n\r\n";
-  usb_serial_write((uint8_t*)welcome, strlen(welcome));
+  /* Trigger automatic bitrate detection at startup */
+  autobaud_start();
   
   can_frame_t rx_frame;
-  char cmd_buf[32];
-  int cmd_ptr = 0;
   char log_buf[128];
   
   /* Infinite loop */
   for(;;)
   {
-    /* 1. Handle Serial Commands */
-    uint8_t c;
-    if (usb_serial_read(&c) == 0) {
-        usb_serial_write(&c, 1); // Echo
-        if (c == '\r' || c == '\n') {
-            cmd_buf[cmd_ptr] = '\0';
-            if (cmd_ptr > 0) {
-                uint32_t freq;
-                int mode;
-                if (sscanf(cmd_buf, "%lu %d", &freq, &mode) == 2) {
-                    can_driver_stop();
-                    if (can_driver_configure(freq_to_bitrate(freq), (can_mode_t)mode) == 0) {
-                        sprintf(log_buf, "\r\nOK: Reconfigured to %lu bps, mode %d\r\n", freq, mode);
-                    } else {
-                        sprintf(log_buf, "\r\nERROR: Configuration failed\r\n");
-                    }
-                    can_driver_start();
-                    usb_serial_write((uint8_t*)log_buf, strlen(log_buf));
-                }
-            }
-            cmd_ptr = 0;
-        } else if (cmd_ptr < sizeof(cmd_buf) - 1) {
-            cmd_buf[cmd_ptr++] = c;
-        }
-    }
-
-    /* 2. Bridge CAN RX to USB */
+    /* Bridge CAN RX to USB (active once autobaud finishes and starts driver) */
     if (can_driver_read(&rx_frame) == 0) {
         int len = snprintf(log_buf, sizeof(log_buf), "CAN RX: ID=0x%03lX DLC=%d DATA=", 
                           rx_frame.id, rx_frame.dlc);

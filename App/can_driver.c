@@ -6,8 +6,10 @@
 
 #include "can_driver.h"
 #include "can_timing.h"
+#include "autobaud.h"
 #include "FreeRTOS.h"
 #include "queue.h"
+#include "task.h"
 
 extern CAN_HandleTypeDef hcan1;
 
@@ -188,6 +190,10 @@ void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *hcan)
             if (can_rx_queue != NULL) {
                 BaseType_t xHigherPriorityTaskWoken = pdFALSE;
                 xQueueSendFromISR(can_rx_queue, &frame, &xHigherPriorityTaskWoken);
+                
+                /* Notify autobaud task if it's scanning */
+                autobaud_notify_frame();
+                
                 portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
             }
         }
