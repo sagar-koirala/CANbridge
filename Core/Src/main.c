@@ -26,6 +26,7 @@
 #include "usb_serial.h"
 #include "can_driver.h"
 #include "autobaud.h"
+#include "slcan.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -381,26 +382,29 @@ void StartDefaultTask(void *argument)
   /* USER CODE BEGIN 5 */
   /* Initialize software resources */
   can_driver_init();
+  slcan_init((slcan_write_fn_t)usb_serial_write);
   
   /* Trigger automatic bitrate detection at startup */
   autobaud_start();
   
   can_frame_t rx_frame;
-  char log_buf[128];
+  uint8_t usb_byte;
+  char slcan_buf[32];
   
   /* Infinite loop */
   for(;;)
   {
-    /* Bridge CAN RX to USB (active once autobaud finishes and starts driver) */
+    /* 1. Process USB CDC -> SLCAN Parser */
+    while (usb_serial_read(&usb_byte) == 0) {
+        slcan_process_byte(usb_byte);
+    }
+
+    /* 2. Process CAN RX -> SLCAN Encoder -> USB CDC */
     if (can_driver_read(&rx_frame) == 0) {
-        int len = snprintf(log_buf, sizeof(log_buf), "CAN RX: ID=0x%03lX DLC=%d DATA=", 
-                          rx_frame.id, rx_frame.dlc);
-        usb_serial_write((uint8_t*)log_buf, len);
-        for (int i = 0; i < rx_frame.dlc; i++) {
-            len = snprintf(log_buf, sizeof(log_buf), "%02X ", rx_frame.data[i]);
-            usb_serial_write((uint8_t*)log_buf, len);
+        int len = slcan_encode_frame(&rx_frame, slcan_buf, sizeof(slcan_buf));
+        if (len > 0) {
+            usb_serial_write((uint8_t*)slcan_buf, len);
         }
-        usb_serial_write((uint8_t*)"\r\n", 2);
     }
     
     HAL_GPIO_TogglePin(GPIOC, GPIO_PIN_1);

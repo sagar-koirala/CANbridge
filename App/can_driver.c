@@ -15,6 +15,7 @@ extern CAN_HandleTypeDef hcan1;
 
 static bool can_started = false;
 static can_mode_t current_mode = CAN_OPMODE_NORMAL;
+static uint32_t can_rx_drop_count = 0;
 
 #define CAN_RX_QUEUE_LEN 32
 static QueueHandle_t can_rx_queue;
@@ -165,6 +166,72 @@ int can_driver_read(can_frame_t *frame)
 }
 
 /**
+ * @brief Transmit a CAN frame
+ * @param frame Pointer to frame data
+ * @return 0 on success, -1 on failure/busy
+ */
+int can_driver_transmit(const can_frame_t *frame)
+{
+    if (!can_started || frame == NULL) return -1;
+    if (current_mode == CAN_OPMODE_LISTEN_ONLY) return -1;
+
+    CAN_TxHeaderTypeDef tx_header;
+    uint32_t tx_mailbox;
+
+    if (frame->is_extended) {
+        tx_header.IDE = CAN_ID_EXT;
+        tx_header.ExtId = frame->id;
+    } else {
+        tx_header.IDE = CAN_ID_STD;
+        tx_header.StdId = frame->id;
+    }
+
+    tx_header.RTR = frame->is_rtr ? CAN_RTR_REMOTE : CAN_RTR_DATA;
+    tx_header.DLC = frame->dlc;
+    tx_header.TransmitGlobalTime = DISABLE;
+
+    /* Check for a free mailbox (non-blocking) */
+    if (HAL_CAN_GetTxMailboxesFreeLevel(&hcan1) == 0) return -1;
+
+    if (HAL_CAN_AddTxMessage(&hcan1, &tx_header, (uint8_t*)frame->data, &tx_mailbox) != HAL_OK) {
+        return -1;
+    }
+
+    return 0;
+}
+
+/**
+ * @brief Get status flags for SLCAN 'F' command
+ */
+uint8_t can_driver_get_status_flags(void)
+{
+    uint32_t esr = hcan1.Instance->ESR;
+    uint8_t flags = 0;
+
+    if (esr & CAN_ESR_EWGF) flags |= CAN_STATUS_WARNING;
+    if (esr & CAN_ESR_EPVF) flags |= CAN_STATUS_PASSIVE;
+    if (esr & CAN_ESR_BOFF) flags |= CAN_STATUS_BUS_OFF;
+    
+    return flags;
+}
+
+/**
+ * @brief Reset internal drop counters
+ */
+void can_driver_reset_counters(void)
+{
+    can_rx_drop_count = 0;
+}
+
+/**
+ * @brief Get RX drop count
+ */
+uint32_t can_driver_get_rx_drop_count(void)
+{
+    return can_rx_drop_count;
+}
+
+/**
  * @brief HAL Callback: CAN RX FIFO 0 message pending
  * @param hcan CAN handle
  */
@@ -189,7 +256,9 @@ void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *hcan)
             /* Push to the asynchronous queue */
             if (can_rx_queue != NULL) {
                 BaseType_t xHigherPriorityTaskWoken = pdFALSE;
-                xQueueSendFromISR(can_rx_queue, &frame, &xHigherPriorityTaskWoken);
+                if (xQueueSendFromISR(can_rx_queue, &frame, &xHigherPriorityTaskWoken) == errQUEUE_FULL) {
+                    can_rx_drop_count++;
+                }
                 
                 /* Notify autobaud task if it's scanning */
                 autobaud_notify_frame();

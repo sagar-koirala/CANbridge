@@ -36,6 +36,13 @@ typedef enum {
 } can_mode_t;
 
 /**
+ * @brief SLCAN Status Flags (Mapped from ESR)
+ */
+#define CAN_STATUS_WARNING   0x01
+#define CAN_STATUS_PASSIVE   0x02
+#define CAN_STATUS_BUS_OFF   0x04
+
+/**
  * @brief Unified CAN frame structure
  */
 typedef struct {
@@ -47,8 +54,8 @@ typedef struct {
     uint32_t timestamp;     /*!< System tick at time of reception */
     } can_frame_t;
 
-    /**
-    * @brief Initialize software resources (queues) and hardware filters.
+/**
+ * @brief Initialize software resources (queues) and hardware filters.
  * @return 0 on success, -1 on failure.
  */
 int can_driver_init(void);
@@ -85,5 +92,29 @@ bool can_driver_is_started(void);
  * @return 0 if a frame was read, -1 if the queue is empty.
  */
 int can_driver_read(can_frame_t *frame);
+
+/**
+ * @brief Transmit a CAN frame.
+ * @param frame Pointer to frame data.
+ * @return 0 on success, -1 on failure/busy.
+ */
+int can_driver_transmit(const can_frame_t *frame);
+
+/**
+ * @brief Get status flags for SLCAN 'F' command.
+ * @return Byte representing CAN error states.
+ */
+uint8_t can_driver_get_status_flags(void);
+
+/**
+ * @brief Reset internal drop counters.
+ */
+void can_driver_reset_counters(void);
+
+/**
+ * @brief Get the number of dropped RX frames due to queue overflow.
+ * @return Count of dropped frames.
+ */
+uint32_t can_driver_get_rx_drop_count(void);
 
 #endif /* CAN_DRIVER_H */

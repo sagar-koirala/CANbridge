@@ -50,6 +50,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     App/can_driver.c
     App/can_timing.c
     App/autobaud.c
+    App/slcan.c
 )
 
 # Add include paths
