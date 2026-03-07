@@ -13,7 +13,18 @@
 #define HW_VERSION_STR      "1010"  /* ATU 1.0 */
 #define FW_VERSION_STR      "0101"  /* v1.1 */
 
+/* --- FreeRTOS Queue Depths --- */
+#define CAN_RX_QUEUE_LEN    512
+#define SLCAN_TX_QUEUE_LEN  512
+
+/* --- FreeRTOS Task Stack Sizes (Words) --- */
+#define CAN_RX_TASK_STACK_SIZE  256
+#define SLCAN_TASK_STACK_SIZE   512
+#define AUTOBAUD_TASK_STACK_SIZE 256
+
 /* --- CAN Configuration --- */
 #define DEFAULT_CAN_BITRATE       CAN_BITRATE_250K
+#define CAN_SCAN_ENABLED          1
+#define CAN_SCAN_DWELL_MS         300
 
 #endif /* APP_CONFIG_H */

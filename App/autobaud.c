@@ -10,15 +10,11 @@
 
 #include "autobaud.h"
 #include "can_driver.h"
-#include "usb_serial.h"
+#include "slcan.h"
+#include "app_config.h"
 #include "FreeRTOS.h"
 #include "task.h"
-#include <stdio.h>
-#include <string.h>
-
-/* Configuration constants (to be moved to app_config.h in later commits) */
-#define AUTOBAUD_TASK_STACK_SIZE 256
-#define CAN_SCAN_DWELL_MS         300
+#include "queue.h"
 
 /* Static memory and handle ownership */
 static TaskHandle_t autobaud_task_handle = NULL;
@@ -29,19 +25,16 @@ static volatile bool autobaud_in_progress = false;
 /**
  * @brief Standard bitrate scan order (high probability first)
  */
-static const struct {
-    can_bitrate_t rate;
-    const char *name;
-} scan_order[] = {
-    {CAN_BITRATE_500K,  "500k"},
-    {CAN_BITRATE_250K,  "250k"},
-    {CAN_BITRATE_125K,  "125k"},
-    {CAN_BITRATE_1000K, "1000k"},
-    {CAN_BITRATE_100K,  "100k"},
-    {CAN_BITRATE_50K,   "50k"},
-    {CAN_BITRATE_20K,   "20k"},
-    {CAN_BITRATE_10K,   "10k"},
-    {CAN_BITRATE_800K,  "800k"}
+static const can_bitrate_t scan_order[] = {
+    CAN_BITRATE_500K,
+    CAN_BITRATE_250K,
+    CAN_BITRATE_125K,
+    CAN_BITRATE_1000K,
+    CAN_BITRATE_100K,
+    CAN_BITRATE_50K,
+    CAN_BITRATE_20K,
+    CAN_BITRATE_10K,
+    CAN_BITRATE_800K
 };
 #define SCAN_ORDER_COUNT (sizeof(scan_order) / sizeof(scan_order[0]))
 
@@ -71,9 +64,7 @@ bool autobaud_is_running(void)
 void autobaud_notify_frame(void)
 {
     if (autobaud_task_handle != NULL) {
-        BaseType_t xHigherPriorityTaskWoken = pdFALSE;
-        vTaskNotifyGiveFromISR(autobaud_task_handle, &xHigherPriorityTaskWoken);
-        portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
+        xTaskNotifyGive(autobaud_task_handle);
     }
 }
 
@@ -83,34 +74,29 @@ void autobaud_notify_frame(void)
 void autobaud_task_entry(void *argument)
 {
     (void)argument;
-    char log[64];
     autobaud_in_progress = true;
-    
-    sprintf(log, "\r\n--- Starting Autobaud Scan ---\r\n");
-    usb_serial_write((uint8_t*)log, strlen(log));
+    QueueHandle_t driver_queue = can_driver_get_rx_queue();
 
     for (uint8_t i = 0; i < SCAN_ORDER_COUNT; i++) {
         can_driver_stop();
-        
-        sprintf(log, "Scanning %s...\r\n", scan_order[i].name);
-        usb_serial_write((uint8_t*)log, strlen(log));
 
-        if (can_driver_configure(scan_order[i].rate, CAN_OPMODE_LISTEN_ONLY) != 0) continue;
+        if (can_driver_configure(scan_order[i], CAN_OPMODE_LISTEN_ONLY) != 0) continue;
         
-        /* Drain any stale notifications */
+        /* Flush driver queue and drain stale notifications */
+        xQueueReset(driver_queue);
         ulTaskNotifyTake(pdTRUE, 0);
 
         if (can_driver_start() == 0) {
-            /* Wait for notification from ISR indicating a frame was received */
+            /* Wait for notification from can_rx_task indicating a frame was received */
             if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(CAN_SCAN_DWELL_MS)) > 0) {
-                /* Valid bitrate detected! */
-                sprintf(log, "SUCCESS: Detected bitrate %s\r\n", scan_order[i].name);
-                usb_serial_write((uint8_t*)log, strlen(log));
-                
                 /* Switch to normal mode at detected rate */
                 can_driver_stop();
-                can_driver_configure(scan_order[i].rate, CAN_OPMODE_NORMAL);
+                can_driver_configure(scan_order[i], CAN_OPMODE_NORMAL);
                 can_driver_start();
+
+                /* Sync SLCAN state */
+                slcan_set_bitrate(scan_order[i]);
+                slcan_set_state(SLCAN_STATE_OPEN);
 
                 autobaud_in_progress = false;
                 autobaud_task_handle = NULL;
@@ -121,8 +107,6 @@ void autobaud_task_entry(void *argument)
 
     /* Termination: No valid bitrate found */
     can_driver_stop();
-    sprintf(log, "FAILURE: No active CAN bus detected.\r\n");
-    usb_serial_write((uint8_t*)log, strlen(log));
     
     autobaud_in_progress = false;
     autobaud_task_handle = NULL;

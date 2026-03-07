@@ -11,6 +11,9 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "FreeRTOS.h"
+#include "queue.h"
+
 /**
  * @brief CAN Bitrate enumeration
  */
@@ -116,5 +119,11 @@ void can_driver_reset_counters(void);
  * @return Count of dropped frames.
  */
 uint32_t can_driver_get_rx_drop_count(void);
+
+/**
+ * @brief Get the handle for the internal CAN RX queue.
+ * @return QueueHandle_t.
+ */
+QueueHandle_t can_driver_get_rx_queue(void);
 
 #endif /* CAN_DRIVER_H */

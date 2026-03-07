@@ -23,6 +23,7 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "can_bridge.h"
 #include "usb_serial.h"
 #include "can_driver.h"
 #include "autobaud.h"
@@ -115,8 +116,8 @@ int main(void)
   MX_CAN1_Init();
   MX_UART4_Init();
   /* USER CODE BEGIN 2 */
-  usb_serial_init();
   MX_USB_DEVICE_Init();
+  can_bridge_init();
   /* USER CODE END 2 */
 
   /* Init scheduler */
@@ -377,38 +378,11 @@ static void MX_GPIO_Init(void)
 /* USER CODE END Header_StartDefaultTask */
 void StartDefaultTask(void *argument)
 {
-  /* init code for USB_DEVICE */
-
   /* USER CODE BEGIN 5 */
-  /* Initialize software resources */
-  can_driver_init();
-  slcan_init((slcan_write_fn_t)usb_serial_write);
-  
-  /* Trigger automatic bitrate detection at startup */
-  autobaud_start();
-  
-  can_frame_t rx_frame;
-  uint8_t usb_byte;
-  char slcan_buf[32];
-  
-  /* Infinite loop */
+  /* Infinite loop, default task isn't used anymore*/
   for(;;)
   {
-    /* 1. Process USB CDC -> SLCAN Parser */
-    while (usb_serial_read(&usb_byte) == 0) {
-        slcan_process_byte(usb_byte);
-    }
-
-    /* 2. Process CAN RX -> SLCAN Encoder -> USB CDC */
-    if (can_driver_read(&rx_frame) == 0) {
-        int len = slcan_encode_frame(&rx_frame, slcan_buf, sizeof(slcan_buf));
-        if (len > 0) {
-            usb_serial_write((uint8_t*)slcan_buf, len);
-        }
-    }
-    
-    HAL_GPIO_TogglePin(GPIOC, GPIO_PIN_1);
-    osDelay(1);
+    osDelay(1000);
   }
   /* USER CODE END 5 */
 }

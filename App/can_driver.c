@@ -7,6 +7,7 @@
 #include "can_driver.h"
 #include "can_timing.h"
 #include "autobaud.h"
+#include "app_config.h"
 #include "FreeRTOS.h"
 #include "queue.h"
 #include "task.h"
@@ -17,7 +18,6 @@ static bool can_started = false;
 static can_mode_t current_mode = CAN_OPMODE_NORMAL;
 static uint32_t can_rx_drop_count = 0;
 
-#define CAN_RX_QUEUE_LEN 32
 static QueueHandle_t can_rx_queue;
 static StaticQueue_t can_rx_queue_struct;
 static uint8_t can_rx_queue_mem[CAN_RX_QUEUE_LEN * sizeof(can_frame_t)];
@@ -166,7 +166,7 @@ int can_driver_read(can_frame_t *frame)
 }
 
 /**
- * @brief Transmit a CAN frame
+ * @brief Transmit a CAN frame synchronously using a free mailbox
  * @param frame Pointer to frame data
  * @return 0 on success, -1 on failure/busy
  */
@@ -232,6 +232,14 @@ uint32_t can_driver_get_rx_drop_count(void)
 }
 
 /**
+ * @brief Get the handle for the internal CAN RX queue
+ */
+QueueHandle_t can_driver_get_rx_queue(void)
+{
+    return can_rx_queue;
+}
+
+/**
  * @brief HAL Callback: CAN RX FIFO 0 message pending
  * @param hcan CAN handle
  */
@@ -259,9 +267,6 @@ void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *hcan)
                 if (xQueueSendFromISR(can_rx_queue, &frame, &xHigherPriorityTaskWoken) == errQUEUE_FULL) {
                     can_rx_drop_count++;
                 }
-                
-                /* Notify autobaud task if it's scanning */
-                autobaud_notify_frame();
                 
                 portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
             }
