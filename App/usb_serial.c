@@ -14,12 +14,12 @@
 #include <string.h>
 
 /* RX Buffer: Host -> MCU */
-#define USB_RX_BUF_SIZE 512
+#define USB_RX_BUF_SIZE 2048
 static uint8_t rx_mem[USB_RX_BUF_SIZE];
 static ring_buffer_t rx_rb;
 
 /* TX Buffer: MCU -> Host */
-#define USB_TX_BUF_SIZE 4096
+#define USB_TX_BUF_SIZE 8192
 #define USB_TX_CHUNK_SIZE 64
 static uint8_t tx_mem[USB_TX_BUF_SIZE];
 static ring_buffer_t tx_rb;
