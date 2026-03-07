@@ -26,9 +26,15 @@ static TaskHandle_t can_rx_task_handle;
 static StaticTask_t can_rx_task_struct;
 static StackType_t can_rx_task_stack[CAN_RX_TASK_STACK_SIZE];
 
+static TaskHandle_t can_tx_task_handle;
+static StaticTask_t can_tx_task_struct;
+static StackType_t can_tx_task_stack[CAN_TX_TASK_STACK_SIZE];
+
 static TaskHandle_t slcan_task_handle;
 static StaticTask_t slcan_task_struct;
 static StackType_t slcan_task_stack[SLCAN_TASK_STACK_SIZE];
+
+extern CAN_HandleTypeDef hcan1;
 
 /* --- Hook Implementations --- */
 
@@ -70,7 +76,52 @@ static void can_rx_task(void *argument)
 }
 
 /**
- * @brief Task 2 — slcan_task: Handles USB serial I/O and SLCAN protocol
+ * @brief Task 2 — can_tx_task: Feeds bxCAN hardware mailboxes from the TX software queue
+ */
+static void can_tx_task(void *argument)
+{
+    (void)argument;
+    can_frame_t frame;
+    QueueHandle_t tx_queue = can_driver_get_tx_queue();
+
+    while (1) {
+        /* Wait for a frame to transmit from the queue */
+        if (xQueueReceive(tx_queue, &frame, portMAX_DELAY) == pdPASS) {
+            /* 
+             * Wait until a bxCAN hardware mailbox becomes free.
+             * If all three hardware mailboxes are currently full, the task blocks
+             * efficiently on a FreeRTOS task notification. When any transmission
+             * completes, aborts, or errors, the CAN TX/SCE ISR triggers the HAL 
+             * callbacks, which notify this task to resume and check the free level again.
+             */
+            while (HAL_CAN_GetTxMailboxesFreeLevel(&hcan1) == 0) {
+                ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+            }
+
+            /* Prepare TX header */
+            CAN_TxHeaderTypeDef tx_header;
+            uint32_t tx_mailbox;
+            
+            if (frame.is_extended) {
+                tx_header.IDE = CAN_ID_EXT;
+                tx_header.ExtId = frame.id;
+            } else {
+                tx_header.IDE = CAN_ID_STD;
+                tx_header.StdId = frame.id;
+            }
+            
+            tx_header.RTR = frame.is_rtr ? CAN_RTR_REMOTE : CAN_RTR_DATA;
+            tx_header.DLC = frame.dlc;
+            tx_header.TransmitGlobalTime = DISABLE;
+
+            /* Add message to the hardware mailbox */
+            HAL_CAN_AddTxMessage(&hcan1, &tx_header, frame.data, &tx_mailbox);
+        }
+    }
+}
+
+/**
+ * @brief Task 3 — slcan_task: Handles USB serial I/O and SLCAN protocol
  */
 static void slcan_task(void *argument)
 {
@@ -115,6 +166,9 @@ void can_bridge_init(void)
     can_rx_task_handle = xTaskCreateStatic(can_rx_task, "CAN_RX", CAN_RX_TASK_STACK_SIZE, 
                                           NULL, 4, can_rx_task_stack, &can_rx_task_struct);
     
+    can_tx_task_handle = xTaskCreateStatic(can_tx_task, "CAN_TX", CAN_TX_TASK_STACK_SIZE, 
+                                          NULL, 4, can_tx_task_stack, &can_tx_task_struct);
+    
     slcan_task_handle = xTaskCreateStatic(slcan_task, "SLCAN", SLCAN_TASK_STACK_SIZE, 
                                          NULL, 3, slcan_task_stack, &slcan_task_struct);
 
@@ -122,4 +176,11 @@ void can_bridge_init(void)
 #if CAN_SCAN_ENABLED
     autobaud_start();
 #endif
+}
+
+void can_bridge_notify_tx_complete_from_isr(BaseType_t *pxHigherPriorityTaskWoken)
+{
+    if (can_tx_task_handle != NULL) {
+        vTaskNotifyGiveFromISR(can_tx_task_handle, pxHigherPriorityTaskWoken);
+    }
 }

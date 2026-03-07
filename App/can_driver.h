@@ -126,4 +126,10 @@ uint32_t can_driver_get_rx_drop_count(void);
  */
 QueueHandle_t can_driver_get_rx_queue(void);
 
+/**
+ * @brief Get the handle for the internal CAN TX queue.
+ * @return QueueHandle_t.
+ */
+QueueHandle_t can_driver_get_tx_queue(void);
+
 #endif /* CAN_DRIVER_H */

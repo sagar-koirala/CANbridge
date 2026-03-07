@@ -15,10 +15,12 @@
 
 /* --- FreeRTOS Queue Depths --- */
 #define CAN_RX_QUEUE_LEN    512
+#define CAN_TX_QUEUE_LEN    512
 #define SLCAN_TX_QUEUE_LEN  512
 
 /* --- FreeRTOS Task Stack Sizes (Words) --- */
 #define CAN_RX_TASK_STACK_SIZE  256
+#define CAN_TX_TASK_STACK_SIZE  256
 #define SLCAN_TASK_STACK_SIZE   512
 #define AUTOBAUD_TASK_STACK_SIZE 256
 

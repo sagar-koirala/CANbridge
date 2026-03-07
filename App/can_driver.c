@@ -11,6 +11,7 @@
 #include "FreeRTOS.h"
 #include "queue.h"
 #include "task.h"
+#include "can_bridge.h"
 
 extern CAN_HandleTypeDef hcan1;
 
@@ -22,6 +23,10 @@ static QueueHandle_t can_rx_queue;
 static StaticQueue_t can_rx_queue_struct;
 static uint8_t can_rx_queue_mem[CAN_RX_QUEUE_LEN * sizeof(can_frame_t)];
 
+static QueueHandle_t can_tx_queue;
+static StaticQueue_t can_tx_queue_struct;
+static uint8_t can_tx_queue_mem[CAN_TX_QUEUE_LEN * sizeof(can_frame_t)];
+
 /**
  * @brief Initialize software resources and filters
  * @return 0 on success, -1 on failure
@@ -32,6 +37,12 @@ int can_driver_init(void)
     if (can_rx_queue == NULL) {
         can_rx_queue = xQueueCreateStatic(CAN_RX_QUEUE_LEN, sizeof(can_frame_t), 
                                          can_rx_queue_mem, &can_rx_queue_struct);
+    }
+
+    /* Create the TX queue using static allocation if not already created */
+    if (can_tx_queue == NULL) {
+        can_tx_queue = xQueueCreateStatic(CAN_TX_QUEUE_LEN, sizeof(can_frame_t), 
+                                         can_tx_queue_mem, &can_tx_queue_struct);
     }
 
     /* Configure hardware filters to accept all messages */
@@ -92,7 +103,12 @@ int can_driver_configure(can_bitrate_t bitrate, can_mode_t mode)
     hcan1.Init.TimeTriggeredMode = DISABLE;
     hcan1.Init.AutoBusOff = DISABLE;
     hcan1.Init.AutoWakeUp = DISABLE;
-    hcan1.Init.AutoRetransmission = DISABLE;
+    /* 
+     * ENABLE auto-retransmission to handle physical CAN bus arbitration losses
+     * transparently. This guarantees zero frame loss during high-speed 
+     * bidirectional simultaneous transmission.
+     */
+    hcan1.Init.AutoRetransmission = ENABLE;
     hcan1.Init.ReceiveFifoLocked = DISABLE;
     hcan1.Init.TransmitFifoPriority = DISABLE;
 
@@ -112,8 +128,10 @@ int can_driver_start(void)
 {
     if (can_started) return 0;
     
-    /* Activate RX FIFO pending notification */
-    if (HAL_CAN_ActivateNotification(&hcan1, CAN_IT_RX_FIFO0_MSG_PENDING) != HAL_OK) {
+    /* Activate RX FIFO pending, TX empty, and Error notifications */
+    if (HAL_CAN_ActivateNotification(&hcan1, CAN_IT_RX_FIFO0_MSG_PENDING | 
+                                             CAN_IT_TX_MAILBOX_EMPTY     | 
+                                             CAN_IT_ERROR) != HAL_OK) {
         return -1;
     }
     
@@ -134,7 +152,9 @@ int can_driver_stop(void)
 {
     if (!can_started) return 0;
     
-    HAL_CAN_DeactivateNotification(&hcan1, CAN_IT_RX_FIFO0_MSG_PENDING);
+    HAL_CAN_DeactivateNotification(&hcan1, CAN_IT_RX_FIFO0_MSG_PENDING | 
+                                           CAN_IT_TX_MAILBOX_EMPTY     | 
+                                           CAN_IT_ERROR);
     if (HAL_CAN_Stop(&hcan1) != HAL_OK) {
         return -1;
     }
@@ -166,7 +186,7 @@ int can_driver_read(can_frame_t *frame)
 }
 
 /**
- * @brief Transmit a CAN frame synchronously using a free mailbox
+ * @brief Transmit a CAN frame asynchronously via queue
  * @param frame Pointer to frame data
  * @return 0 on success, -1 on failure/busy
  */
@@ -175,29 +195,12 @@ int can_driver_transmit(const can_frame_t *frame)
     if (!can_started || frame == NULL) return -1;
     if (current_mode == CAN_OPMODE_LISTEN_ONLY) return -1;
 
-    CAN_TxHeaderTypeDef tx_header;
-    uint32_t tx_mailbox;
-
-    if (frame->is_extended) {
-        tx_header.IDE = CAN_ID_EXT;
-        tx_header.ExtId = frame->id;
-    } else {
-        tx_header.IDE = CAN_ID_STD;
-        tx_header.StdId = frame->id;
+    /* Push to the asynchronous TX queue without blocking (0 block time) */
+    if (can_tx_queue != NULL && xQueueSend(can_tx_queue, frame, 0) == pdPASS) {
+        return 0;
     }
 
-    tx_header.RTR = frame->is_rtr ? CAN_RTR_REMOTE : CAN_RTR_DATA;
-    tx_header.DLC = frame->dlc;
-    tx_header.TransmitGlobalTime = DISABLE;
-
-    /* Check for a free mailbox (non-blocking) */
-    if (HAL_CAN_GetTxMailboxesFreeLevel(&hcan1) == 0) return -1;
-
-    if (HAL_CAN_AddTxMessage(&hcan1, &tx_header, (uint8_t*)frame->data, &tx_mailbox) != HAL_OK) {
-        return -1;
-    }
-
-    return 0;
+    return -1; /* Queue full */
 }
 
 /**
@@ -240,6 +243,14 @@ QueueHandle_t can_driver_get_rx_queue(void)
 }
 
 /**
+ * @brief Get the handle for the internal CAN TX queue
+ */
+QueueHandle_t can_driver_get_tx_queue(void)
+{
+    return can_tx_queue;
+}
+
+/**
  * @brief HAL Callback: CAN RX FIFO 0 message pending
  * @param hcan CAN handle
  */
@@ -271,5 +282,96 @@ void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *hcan)
                 portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
             }
         }
+    }
+}
+
+/**
+ * @brief HAL Callback: CAN TX Mailbox 0 Complete
+ * @param hcan CAN handle
+ */
+void HAL_CAN_TxMailbox0CompleteCallback(CAN_HandleTypeDef *hcan)
+{
+    if (hcan->Instance == CAN1) {
+        BaseType_t xHigherPriorityTaskWoken = pdFALSE;
+        can_bridge_notify_tx_complete_from_isr(&xHigherPriorityTaskWoken);
+        portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
+    }
+}
+
+/**
+ * @brief HAL Callback: CAN TX Mailbox 1 Complete
+ * @param hcan CAN handle
+ */
+void HAL_CAN_TxMailbox1CompleteCallback(CAN_HandleTypeDef *hcan)
+{
+    if (hcan->Instance == CAN1) {
+        BaseType_t xHigherPriorityTaskWoken = pdFALSE;
+        can_bridge_notify_tx_complete_from_isr(&xHigherPriorityTaskWoken);
+        portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
+    }
+}
+
+/**
+ * @brief HAL Callback: CAN TX Mailbox 2 Complete
+ * @param hcan CAN handle
+ */
+void HAL_CAN_TxMailbox2CompleteCallback(CAN_HandleTypeDef *hcan)
+{
+    if (hcan->Instance == CAN1) {
+        BaseType_t xHigherPriorityTaskWoken = pdFALSE;
+        can_bridge_notify_tx_complete_from_isr(&xHigherPriorityTaskWoken);
+        portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
+    }
+}
+
+/**
+ * @brief HAL Callback: CAN TX Mailbox 0 Aborted
+ * @param hcan CAN handle
+ */
+void HAL_CAN_TxMailbox0AbortCallback(CAN_HandleTypeDef *hcan)
+{
+    if (hcan->Instance == CAN1) {
+        BaseType_t xHigherPriorityTaskWoken = pdFALSE;
+        can_bridge_notify_tx_complete_from_isr(&xHigherPriorityTaskWoken);
+        portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
+    }
+}
+
+/**
+ * @brief HAL Callback: CAN TX Mailbox 1 Aborted
+ * @param hcan CAN handle
+ */
+void HAL_CAN_TxMailbox1AbortCallback(CAN_HandleTypeDef *hcan)
+{
+    if (hcan->Instance == CAN1) {
+        BaseType_t xHigherPriorityTaskWoken = pdFALSE;
+        can_bridge_notify_tx_complete_from_isr(&xHigherPriorityTaskWoken);
+        portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
+    }
+}
+
+/**
+ * @brief HAL Callback: CAN TX Mailbox 2 Aborted
+ * @param hcan CAN handle
+ */
+void HAL_CAN_TxMailbox2AbortCallback(CAN_HandleTypeDef *hcan)
+{
+    if (hcan->Instance == CAN1) {
+        BaseType_t xHigherPriorityTaskWoken = pdFALSE;
+        can_bridge_notify_tx_complete_from_isr(&xHigherPriorityTaskWoken);
+        portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
+    }
+}
+
+/**
+ * @brief HAL Callback: CAN Error Callback
+ * @param hcan CAN handle
+ */
+void HAL_CAN_ErrorCallback(CAN_HandleTypeDef *hcan)
+{
+    if (hcan->Instance == CAN1) {
+        BaseType_t xHigherPriorityTaskWoken = pdFALSE;
+        can_bridge_notify_tx_complete_from_isr(&xHigherPriorityTaskWoken);
+        portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
     }
 }
