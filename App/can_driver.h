@@ -59,13 +59,16 @@ typedef struct {
     } can_frame_t;
 
 /**
- * @brief Initialize software resources (queues) and hardware filters.
+ * @brief Initialize one-time software resources (FreeRTOS static queues) and apply initial filters.
+ * @note This function should be called exactly once at system boot before the scheduler starts.
  * @return 0 on success, -1 on failure.
  */
 int can_driver_init(void);
 
 /**
- * @brief Configure CAN bitrate and mode using the timing calculation engine.
+ * @brief Configure CAN hardware timing and mode dynamically at runtime.
+ * @note Reconfigures physical registers (executes full bxCAN DeInit/Init) and re-applies
+ *       filters to the hardware, without touching or re-creating FreeRTOS queues.
  * @param bitrate Target bitrate enum.
  * @param mode Normal, Listen-Only, or Loopback.
  * @return 0 on success, -1 if configuration failed.

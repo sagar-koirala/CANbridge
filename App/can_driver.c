@@ -28,24 +28,14 @@ static StaticQueue_t can_tx_queue_struct;
 static uint8_t can_tx_queue_mem[CAN_TX_QUEUE_LEN * sizeof(can_frame_t)];
 
 /**
- * @brief Initialize software resources and filters
+ * @brief Configure hardware filters to accept all standard and extended CAN frames.
+ * @note This is a private hardware register configuration helper. Since bxCAN filters
+ *       are completely wiped and disabled during HAL_CAN_DeInit(), this helper must
+ *       be re-run on every hardware configuration sweep.
  * @return 0 on success, -1 on failure
  */
-int can_driver_init(void)
+static int configure_hardware_filters(void)
 {
-    /* Create the RX queue using static allocation if not already created */
-    if (can_rx_queue == NULL) {
-        can_rx_queue = xQueueCreateStatic(CAN_RX_QUEUE_LEN, sizeof(can_frame_t), 
-                                         can_rx_queue_mem, &can_rx_queue_struct);
-    }
-
-    /* Create the TX queue using static allocation if not already created */
-    if (can_tx_queue == NULL) {
-        can_tx_queue = xQueueCreateStatic(CAN_TX_QUEUE_LEN, sizeof(can_frame_t), 
-                                         can_tx_queue_mem, &can_tx_queue_struct);
-    }
-
-    /* Configure hardware filters to accept all messages */
     CAN_FilterTypeDef filter;
     filter.FilterIdHigh = 0x0000;
     filter.FilterIdLow = 0x0000;
@@ -66,7 +56,35 @@ int can_driver_init(void)
 }
 
 /**
- * @brief Combined bitrate and mode configuration
+ * @brief Initialize one-time software resources (FreeRTOS static queues).
+ * @note This function should be called exactly once at system boot before the 
+ *       scheduler starts. It also applies the initial hardware filter settings.
+ * @return 0 on success, -1 on failure
+ */
+int can_driver_init(void)
+{
+    /* Create the RX queue using static allocation if not already created */
+    if (can_rx_queue == NULL) {
+        can_rx_queue = xQueueCreateStatic(CAN_RX_QUEUE_LEN, sizeof(can_frame_t), 
+                                         can_rx_queue_mem, &can_rx_queue_struct);
+    }
+
+    /* Create the TX queue using static allocation if not already created */
+    if (can_tx_queue == NULL) {
+        can_tx_queue = xQueueCreateStatic(CAN_TX_QUEUE_LEN, sizeof(can_frame_t), 
+                                         can_tx_queue_mem, &can_tx_queue_struct);
+    }
+
+    /* Apply initial filter configuration to the bxCAN hardware block */
+    return configure_hardware_filters();
+}
+
+/**
+ * @brief Configure CAN hardware timing and mode dynamically at runtime.
+ * @note This function executes a full bxCAN hardware reset (via HAL_CAN_DeInit)
+ *       to apply the new timing parameters, meaning all hardware registers and filters
+ *       are wiped. Therefore, it calls configure_hardware_filters() at the end to restore
+ *       RX capability, without touching or re-creating the FreeRTOS software queues.
  * @param bitrate Desired bitrate enum
  * @param mode Normal, Listen-Only, or Loopback
  * @return 0 on success, -1 on failure
@@ -127,8 +145,8 @@ int can_driver_configure(can_bitrate_t bitrate, can_mode_t mode)
         xQueueReset(can_tx_queue);
     }
 
-    /* Re-initialize software filters */
-    return can_driver_init();
+    /* Re-apply hardware filters to the freshly initialized bxCAN instance */
+    return configure_hardware_filters();
 }
 
 /**
