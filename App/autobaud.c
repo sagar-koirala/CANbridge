@@ -1,8 +1,8 @@
 /**
  * @file autobaud.c
- * @brief CAN bus auto-baud detection task.
+ * @brief CAN bus auto-baud detection utility.
  * 
- * Iterates through standard CAN bitrates in Listen-Only mode to detect 
+ * Sweeps through standard CAN bitrates in Listen-Only mode to detect 
  * the current bus speed without interfering with active traffic.
  * 
  * @author sagar-koirala
@@ -10,17 +10,10 @@
 
 #include "autobaud.h"
 #include "can_driver.h"
-#include "slcan.h"
 #include "app_config.h"
 #include "FreeRTOS.h"
-#include "task.h"
 #include "queue.h"
-
-/* Static memory and handle ownership */
-static TaskHandle_t autobaud_task_handle = NULL;
-static StaticTask_t autobaud_task_struct;
-static StackType_t autobaud_task_stack[AUTOBAUD_TASK_STACK_SIZE];
-static volatile bool autobaud_in_progress = false;
+#include "task.h"
 
 /**
  * @brief Standard bitrate scan order (high probability first)
@@ -38,77 +31,32 @@ static const can_bitrate_t scan_order[] = {
 };
 #define SCAN_ORDER_COUNT (sizeof(scan_order) / sizeof(scan_order[0]))
 
-void autobaud_start(void)
+can_bitrate_t autobaud_perform_scan(void)
 {
-    if (autobaud_task_handle == NULL) {
-        autobaud_task_handle = xTaskCreateStatic(autobaud_task_entry, "Autobaud", 
-                                                AUTOBAUD_TASK_STACK_SIZE, NULL, 1, 
-                                                autobaud_task_stack, &autobaud_task_struct);
-    }
-}
-
-void autobaud_stop(void)
-{
-    if (autobaud_task_handle != NULL) {
-        vTaskDelete(autobaud_task_handle);
-        autobaud_task_handle = NULL;
-        autobaud_in_progress = false;
-    }
-}
-
-bool autobaud_is_running(void)
-{
-    return autobaud_in_progress;
-}
-
-void autobaud_notify_frame(void)
-{
-    if (autobaud_task_handle != NULL) {
-        xTaskNotifyGive(autobaud_task_handle);
-    }
-}
-
-/**
- * @brief Task entry point for autobaud detection
- */
-void autobaud_task_entry(void *argument)
-{
-    (void)argument;
-    autobaud_in_progress = true;
     QueueHandle_t driver_queue = can_driver_get_rx_queue();
+    can_frame_t dummy_frame;
 
     for (uint8_t i = 0; i < SCAN_ORDER_COUNT; i++) {
         can_driver_stop();
 
-        if (can_driver_configure(scan_order[i], CAN_OPMODE_LISTEN_ONLY) != 0) continue;
+        if (can_driver_configure(scan_order[i], CAN_OPMODE_LISTEN_ONLY) != 0) {
+            continue;
+        }
         
-        /* Flush driver queue and drain stale notifications */
+        /* Flush queue to discard any stale frames from previous attempts */
         xQueueReset(driver_queue);
-        ulTaskNotifyTake(pdTRUE, 0);
 
         if (can_driver_start() == 0) {
-            /* Wait for notification from can_rx_task indicating a frame was received */
-            if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(CAN_SCAN_DWELL_MS)) > 0) {
-                /* Switch to normal mode at detected rate */
+            /* Wait for a frame to arrive on the queue during the dwell time */
+            if (xQueueReceive(driver_queue, &dummy_frame, pdMS_TO_TICKS(CAN_SCAN_DWELL_MS)) == pdPASS) {
+                /* Bitrate detected successfully! */
                 can_driver_stop();
-                can_driver_configure(scan_order[i], CAN_OPMODE_NORMAL);
-                can_driver_start();
-
-                /* Sync SLCAN state */
-                slcan_set_bitrate(scan_order[i]);
-                slcan_set_state(SLCAN_STATE_OPEN);
-
-                autobaud_in_progress = false;
-                autobaud_task_handle = NULL;
-                vTaskDelete(NULL);
+                return scan_order[i];
             }
         }
     }
 
-    /* Termination: No valid bitrate found */
+    /* Clean up if no valid bitrate was found */
     can_driver_stop();
-    
-    autobaud_in_progress = false;
-    autobaud_task_handle = NULL;
-    vTaskDelete(NULL);
+    return CAN_BITRATE_UNKNOWN;
 }

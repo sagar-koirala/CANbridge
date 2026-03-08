@@ -26,7 +26,8 @@ typedef enum {
     CAN_BITRATE_250K = 5,   /*!< 250 kbit/s */
     CAN_BITRATE_500K = 6,   /*!< 500 kbit/s */
     CAN_BITRATE_800K = 7,   /*!< 800 kbit/s */
-    CAN_BITRATE_1000K = 8   /*!< 1 Mbit/s */
+    CAN_BITRATE_1000K = 8,  /*!< 1 Mbit/s */
+    CAN_BITRATE_UNKNOWN = 0xFF /*!< Bitrate detection failed/unknown */
 } can_bitrate_t;
 
 /**

@@ -40,8 +40,7 @@ extern CAN_HandleTypeDef hcan1;
 
 static void pre_open_hook(void)
 {
-    /* Stop any active scanning before the protocol opens the driver */
-    autobaud_stop();
+    /* Stop any active driver before the protocol opens the driver */
     can_driver_stop();
 
     /* Flush the SLCAN TX queue to clear any stale frames before re-opening */
@@ -63,12 +62,6 @@ static void can_rx_task(void *argument)
 
     while (1) {
         if (xQueueReceive(driver_queue, &frame, portMAX_DELAY) == pdPASS) {
-            /* If autobaud is running, notify it and skip forwarding */
-            if (autobaud_is_running()) {
-                autobaud_notify_frame();
-                continue;
-            }
-
             /* Forward to SLCAN task if protocol is open */
             if (slcan_get_state() == SLCAN_STATE_OPEN) {
                 if (xQueueSend(slcan_tx_queue, &frame, 0) == pdPASS) {
@@ -125,6 +118,28 @@ static void can_tx_task(void *argument)
     }
 }
 
+static can_bitrate_t execute_autobaud_scan(void)
+{
+    /* Suspend the RX task so we can control driver queue exclusively */
+    if (can_rx_task_handle != NULL) {
+        vTaskSuspend(can_rx_task_handle);
+    }
+
+    can_bitrate_t detected = autobaud_perform_scan();
+
+    /* Resume the RX task. 
+     * NOTE: In the automatic boot-scan path, can_rx_task will resume and 
+     * immediately block on xQueueReceive(driver_queue, ..., portMAX_DELAY) 
+     * since the CAN driver hasn't been configured and started in NORMAL mode yet. 
+     * This is intentional and perfectly safe; can_rx_task will block harmlessly 
+     * and wake up the instant the driver is restarted and active frames arrive. */
+    if (can_rx_task_handle != NULL) {
+        vTaskResume(can_rx_task_handle);
+    }
+
+    return detected;
+}
+
 /**
  * @brief Task 3 — slcan_task: Handles USB serial I/O and SLCAN protocol
  */
@@ -134,6 +149,28 @@ static void slcan_task(void *argument)
     uint8_t c;
     can_frame_t frame;
     char slcan_buf[32];
+
+#if CAN_SCAN_ENABLED
+    /* Allow the FreeRTOS scheduler to fully settle and all tasks to reach 
+     * their respective blocking points before initiating the boot-time sweep. */
+    vTaskDelay(pdMS_TO_TICKS(10));
+
+    /* Boot-time auto-scan and auto-open */
+    can_bitrate_t detected = execute_autobaud_scan();
+    if (detected != CAN_BITRATE_UNKNOWN) {
+        if (can_driver_configure(detected, CAN_OPMODE_NORMAL) == 0 &&
+            can_driver_start() == 0) {
+            slcan_set_state(SLCAN_STATE_OPEN);
+        }
+    }
+
+    /* Discard any bytes that arrived in the USB RX ring buffer during the scan.
+     * The scan can take up to ~900ms; a host tool may have sent commands (e.g. 
+     * S5\r, O\r, C\r) while waiting. Processing them now against the 
+     * auto-detected/auto-opened state would corrupt it (e.g. a stale C would 
+     * silently close the channel we just opened). */
+    { uint8_t discard; while (usb_serial_read(&discard) == 0) {} }
+#endif
 
     while (1) {
         /* 1. Process all available bytes from USB serial */
@@ -162,6 +199,7 @@ void can_bridge_init(void)
     
     slcan_init((slcan_write_fn_t)usb_serial_write);
     slcan_set_pre_open_callback(pre_open_hook);
+    slcan_set_autobaud_callback(execute_autobaud_scan);
 
     /* 2. Create internal queues */
     slcan_tx_queue = xQueueCreateStatic(SLCAN_TX_QUEUE_LEN, sizeof(can_frame_t), 
@@ -176,11 +214,6 @@ void can_bridge_init(void)
     
     slcan_task_handle = xTaskCreateStatic(slcan_task, "SLCAN", SLCAN_TASK_STACK_SIZE, 
                                          NULL, 3, slcan_task_stack, &slcan_task_struct);
-
-    /* 4. Start automatic bitrate detection if enabled */
-#if CAN_SCAN_ENABLED
-    autobaud_start();
-#endif
 }
 
 void can_bridge_notify_tx_complete_from_isr(BaseType_t *pxHigherPriorityTaskWoken)

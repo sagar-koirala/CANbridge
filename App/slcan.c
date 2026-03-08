@@ -20,6 +20,7 @@ static uint8_t cmd_idx = 0;
 static slcan_state_t current_state = SLCAN_STATE_CLOSED;
 static slcan_write_fn_t slcan_write = NULL;
 static void (*pre_open_cb)(void) = NULL;
+static can_bitrate_t (*autobaud_cb)(void) = NULL;
 
 static bool timestamp_enabled = false;
 static can_bitrate_t pending_bitrate = DEFAULT_CAN_BITRATE;
@@ -92,6 +93,14 @@ void slcan_init(slcan_write_fn_t write_fn)
 void slcan_set_pre_open_callback(void (*callback)(void))
 {
     pre_open_cb = callback;
+}
+
+/**
+ * @brief Set autobaud scan callback
+ */
+void slcan_set_autobaud_callback(can_bitrate_t (*callback)(void))
+{
+    autobaud_cb = callback;
 }
 
 /**
@@ -174,6 +183,26 @@ static void process_command(const char *cmd)
 {
     char c = cmd[0];
     switch (c) {
+        case 'A': /* Custom Autobaud Command */
+            if (current_state == SLCAN_STATE_OPEN) {
+                send_nack();
+            } else if (autobaud_cb != NULL) {
+                can_bitrate_t detected = autobaud_cb();
+                if (detected != CAN_BITRATE_UNKNOWN) {
+                    pending_bitrate = detected;
+                    char resp[8];
+                    snprintf(resp, sizeof(resp), "A%d\r", (int)detected);
+                    if (slcan_write) {
+                        slcan_write((uint8_t*)resp, (uint16_t)strlen(resp));
+                    }
+                } else {
+                    send_nack();
+                }
+            } else {
+                send_nack();
+            }
+            break;
+
         case 'S': /* Setup Bitrate */
             if (current_state == SLCAN_STATE_OPEN) {
                 send_nack();

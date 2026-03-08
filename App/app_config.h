@@ -19,10 +19,9 @@
 #define SLCAN_TX_QUEUE_LEN  512
 
 /* --- FreeRTOS Task Stack Sizes (Words) --- */
-#define CAN_RX_TASK_STACK_SIZE  256
-#define CAN_TX_TASK_STACK_SIZE  256
+#define CAN_RX_TASK_STACK_SIZE  512
+#define CAN_TX_TASK_STACK_SIZE  512
 #define SLCAN_TASK_STACK_SIZE   512
-#define AUTOBAUD_TASK_STACK_SIZE 256
 
 /* --- CAN Configuration --- */
 #define DEFAULT_CAN_BITRATE       CAN_BITRATE_250K
