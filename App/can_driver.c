@@ -116,6 +116,17 @@ int can_driver_configure(can_bitrate_t bitrate, can_mode_t mode)
         return -1;
     }
 
+    /* 
+     * Flush queues on reconfiguration to prevent stale frame leakages across bitrates.
+     * xQueueReset safely empties the queue.
+     */
+    if (can_rx_queue != NULL) {
+        xQueueReset(can_rx_queue);
+    }
+    if (can_tx_queue != NULL) {
+        xQueueReset(can_tx_queue);
+    }
+
     /* Re-initialize software filters */
     return can_driver_init();
 }

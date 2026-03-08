@@ -43,6 +43,11 @@ static void pre_open_hook(void)
     /* Stop any active scanning before the protocol opens the driver */
     autobaud_stop();
     can_driver_stop();
+
+    /* Flush the SLCAN TX queue to clear any stale frames before re-opening */
+    if (slcan_tx_queue != NULL) {
+        xQueueReset(slcan_tx_queue);
+    }
 }
 
 /* --- Task Implementations --- */
