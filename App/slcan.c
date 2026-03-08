@@ -193,7 +193,7 @@ static void process_command(const char *cmd)
                     char resp[8];
                     snprintf(resp, sizeof(resp), "A%d\r", (int)detected);
                     if (slcan_write) {
-                        slcan_write((uint8_t*)resp, (uint16_t)strlen(resp));
+                        slcan_write((const uint8_t*)resp, strlen(resp));
                     }
                 } else {
                     send_nack();
@@ -251,18 +251,18 @@ static void process_command(const char *cmd)
 
         case 'V': /* HW Version */
             if (slcan_write) {
-                slcan_write((uint8_t*)"V" HW_VERSION_STR "\r", (uint16_t)strlen("V" HW_VERSION_STR "\r"));
+                slcan_write((const uint8_t*)"V" HW_VERSION_STR "\r", strlen("V" HW_VERSION_STR "\r"));
             }
             break;
 
         case 'v': /* FW Version */
             if (slcan_write) {
-                slcan_write((uint8_t*)"v" FW_VERSION_STR "\r", (uint16_t)strlen("v" FW_VERSION_STR "\r"));
+                slcan_write((const uint8_t*)"v" FW_VERSION_STR "\r", strlen("v" FW_VERSION_STR "\r"));
             }
             break;
 
         case 'N': /* Serial Number */
-            if (slcan_write) slcan_write((uint8_t*)"N0001\r", 6);
+            if (slcan_write) slcan_write((const uint8_t*)"N0001\r", 6);
             break;
 
         case 'F': /* Status Flags */
@@ -270,7 +270,7 @@ static void process_command(const char *cmd)
                 char buf[8];
                 uint8_t flags = can_driver_get_status_flags();
                 snprintf(buf, sizeof(buf), "F%02X\r", flags);
-                if (slcan_write) slcan_write((uint8_t*)buf, (uint16_t)strlen(buf));
+                if (slcan_write) slcan_write((const uint8_t*)buf, strlen(buf));
             }
             break;
 

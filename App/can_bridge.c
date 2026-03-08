@@ -197,7 +197,7 @@ void can_bridge_init(void)
     can_driver_init();
     usb_serial_init();
     
-    slcan_init((slcan_write_fn_t)usb_serial_write);
+    slcan_init(usb_serial_write);
     slcan_set_pre_open_callback(pre_open_hook);
     slcan_set_autobaud_callback(execute_autobaud_scan);
 
