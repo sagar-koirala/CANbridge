@@ -139,21 +139,27 @@ void usb_serial_tx_complete_callback(void)
         }
     }
 
-    /* 
-     * Dispatch to HAL USB stack. If the peripheral is BUSY, we leave 
-     * tx_busy = true and tx_chunk_len > 0. The actual CDC_TransmitCplt_FS 
-     * interrupt will fire when the current in-flight transfer completes, 
-     * which will trigger a retry via this callback.
-     */
+    /* Dispatch the chunk to the HAL USB stack */
     if (tx_chunk_len > 0) {
-        if (CDC_Transmit_FS(tx_chunk, tx_chunk_len) == USBD_OK) {
+        uint8_t status = CDC_Transmit_FS(tx_chunk, tx_chunk_len);
+        if (status == USBD_OK) {
             tx_chunk_len = 0;
+        } else if (status == USBD_BUSY) {
+            /* 
+             * The physical peripheral is busy sending a previous packet.
+             * Keep tx_busy = true and retain tx_chunk_len > 0 so that
+             * when the completion interrupt fires, it will retry this chunk.
+             * Simply return and wait for the completion interrupt.
+             */
+            return;
         } else {
             /* 
-             * Transmission failed (e.g. device not configured). 
-             * Reset busy flag so we don't get deadlocked. 
+             * Hard failure (e.g. USB disconnected / USBD_FAIL). 
+             * Reset busy flag and chunk length to prevent deadlocks and 
+             * allow the buffer to recover when reconnected.
              */
             tx_busy = false;
+            tx_chunk_len = 0;
         }
     } else {
         tx_busy = false;
