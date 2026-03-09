@@ -12,6 +12,8 @@
 #include "usbd_cdc_if.h"
 #include "stm32l4xx_hal.h"
 #include <string.h>
+#include "FreeRTOS.h"
+#include "task.h"
 
 /* RX Buffer: Host -> MCU */
 #define USB_RX_BUF_SIZE 2048
@@ -101,6 +103,16 @@ void usb_serial_reset_counters(void)
     rx_overrun_count = 0;
 }
 
+static usb_serial_rx_notify_t rx_notify_cb = NULL;
+
+/**
+ * @brief Register callback for fast ISR notifications
+ */
+void usb_serial_set_rx_notify_callback(usb_serial_rx_notify_t cb)
+{
+    rx_notify_cb = cb;
+}
+
 /**
  * @brief USB RX Callback (Called from USBD CDC Interrupt)
  */
@@ -110,6 +122,12 @@ void usb_serial_rx_callback(uint8_t *buf, uint32_t len)
         if (!ring_buffer_put(&rx_rb, buf[i])) {
             rx_overrun_count++;
         }
+    }
+
+    if (rx_notify_cb != NULL) {
+        BaseType_t xHigherPriorityTaskWoken = pdFALSE;
+        rx_notify_cb(&xHigherPriorityTaskWoken);
+        portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
     }
 }
 

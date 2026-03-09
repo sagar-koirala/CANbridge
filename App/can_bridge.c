@@ -191,11 +191,19 @@ static void slcan_task(void *argument)
     }
 }
 
+static void usb_rx_notify_handler(void *pxHigherPriorityTaskWoken)
+{
+    if (slcan_task_handle != NULL) {
+        vTaskNotifyGiveFromISR(slcan_task_handle, (BaseType_t *)pxHigherPriorityTaskWoken);
+    }
+}
+
 void can_bridge_init(void)
 {
     /* 1. Initialize drivers and SLCAN logic */
     can_driver_init();
     usb_serial_init();
+    usb_serial_set_rx_notify_callback(usb_rx_notify_handler);
     
     slcan_init(usb_serial_write);
     slcan_set_pre_open_callback(pre_open_hook);
