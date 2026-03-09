@@ -22,10 +22,14 @@
 #define CAN_RX_TASK_STACK_SIZE  512
 #define CAN_TX_TASK_STACK_SIZE  512
 #define SLCAN_TASK_STACK_SIZE   512
+#define LED_TASK_STACK_SIZE     128
 
 /* --- CAN Configuration --- */
 #define DEFAULT_CAN_BITRATE       CAN_BITRATE_250K
 #define CAN_SCAN_ENABLED          1
 #define CAN_SCAN_DWELL_MS         300
+
+/* --- Status LED Configuration --- */
+#define BOARD_HAS_LEDS            1
 
 #endif /* APP_CONFIG_H */

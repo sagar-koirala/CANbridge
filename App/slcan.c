@@ -9,6 +9,7 @@
  */
 
 #include "slcan.h"
+#include "status_led.h"
 #include "app_config.h"
 #include <string.h>
 #include <stdio.h>
@@ -208,6 +209,7 @@ static void process_command(const char *cmd)
                 send_nack();
             } else if (cmd[1] >= '0' && cmd[1] <= '8') {
                 pending_bitrate = (can_bitrate_t)(cmd[1] - '0');
+                status_led_set(1, LED_OFF); /* Clear error blinking on new configuration */
                 send_ack();
             } else {
                 send_nack();
@@ -229,6 +231,7 @@ static void process_command(const char *cmd)
                 if (can_driver_configure(pending_bitrate, mode) == 0 &&
                     can_driver_start() == 0) {
                     current_state = SLCAN_STATE_OPEN;
+                    status_led_set(1, LED_ON); /* Solid ON when open */
                     send_ack();
                 } else {
                     send_nack();
@@ -240,11 +243,16 @@ static void process_command(const char *cmd)
             if (current_state == SLCAN_STATE_OPEN) {
                 if (can_driver_stop() == 0) {
                     current_state = SLCAN_STATE_CLOSED;
+                    status_led_set(1, LED_OFF); /* Solid OFF when closed */
                     send_ack();
                 } else {
                     send_nack();
                 }
             } else {
+                /* Even if already closed, force stop driver and reset LED to idle state */
+                can_driver_stop();
+                current_state = SLCAN_STATE_CLOSED;
+                status_led_set(1, LED_OFF);
                 send_ack();
             }
             break;

@@ -9,6 +9,7 @@
 #include "slcan.h"
 #include "usb_serial.h"
 #include "autobaud.h"
+#include "status_led.h"
 #include "app_config.h"
 #include "FreeRTOS.h"
 #include "task.h"
@@ -43,6 +44,9 @@ static void pre_open_hook(void)
     /* Stop any active driver before the protocol opens the driver */
     can_driver_stop();
 
+    /* Clear any stale boot-time errors or blinking on manual open */
+    status_led_set(1, LED_OFF);
+
     /* Flush the SLCAN TX queue to clear any stale frames before re-opening */
     if (slcan_tx_queue != NULL) {
         xQueueReset(slcan_tx_queue);
@@ -62,6 +66,9 @@ static void can_rx_task(void *argument)
 
     while (1) {
         if (xQueueReceive(driver_queue, &frame, portMAX_DELAY) == pdPASS) {
+            /* Toggle the activity LED on each received frame */
+            status_led_set(1, LED_TOGGLE_ONCE);
+
             /* Forward to SLCAN task if protocol is open */
             if (slcan_get_state() == SLCAN_STATE_OPEN) {
                 if (xQueueSend(slcan_tx_queue, &frame, 0) == pdPASS) {
@@ -114,6 +121,7 @@ static void can_tx_task(void *argument)
 
             /* Add message to the hardware mailbox */
             HAL_CAN_AddTxMessage(&hcan1, &tx_header, frame.data, &tx_mailbox);
+            status_led_set(1, LED_TOGGLE_ONCE);
         }
     }
 }
@@ -125,7 +133,12 @@ static can_bitrate_t execute_autobaud_scan(void)
         vTaskSuspend(can_rx_task_handle);
     }
 
+    /* Fast blink indicates search in progress */
+    status_led_set(1, LED_BLINK_FAST);
+
     can_bitrate_t detected = autobaud_perform_scan();
+
+    status_led_set(1, LED_OFF); /* Turn off search pattern (success or failure returns to idle) */
 
     /* Resume the RX task. 
      * NOTE: In the automatic boot-scan path, can_rx_task will resume and 
@@ -161,6 +174,7 @@ static void slcan_task(void *argument)
         if (can_driver_configure(detected, CAN_OPMODE_NORMAL) == 0 &&
             can_driver_start() == 0) {
             slcan_set_state(SLCAN_STATE_OPEN);
+            status_led_set(1, LED_ON); /* Solid ON when open */
         }
     }
 
@@ -204,6 +218,10 @@ void can_bridge_init(void)
     can_driver_init();
     usb_serial_init();
     usb_serial_set_rx_notify_callback(usb_rx_notify_handler);
+    
+    /* Initialize status LEDs and create background task */
+    status_led_init();
+    status_led_create_task();
     
     slcan_init(usb_serial_write);
     slcan_set_pre_open_callback(pre_open_hook);

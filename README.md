@@ -53,7 +53,7 @@ CANbridge/
 
 ## Architecture
 
-Three statically allocated FreeRTOS tasks and three static communication queues orchestrate data flow:
+Four statically allocated FreeRTOS tasks and three static communication queues orchestrate data flow:
 
 ### Task Model
 | Task | Priority | Role |
@@ -61,6 +61,7 @@ Three statically allocated FreeRTOS tasks and three static communication queues 
 | `CAN_RX` | 4 | Pulls frames from the Driver RX Queue and forwards them to the SLCAN TX Queue |
 | `CAN_TX` | 4 | Drains the Driver TX Queue and feeds them directly into bxCAN hardware mailboxes |
 | `SLCAN` | 3 | Handles USB CDC character parsing, command decoding, frame formatting, and boot-time auto-baud |
+| `LED` | 1 | Manages system status and CAN activity LED feedback patterns |
 
 ### Data Flow Architecture
 
@@ -124,6 +125,21 @@ With `CAN_SCAN_ENABLED 1` in configuration, the firmware sweeps all supported bi
 
 ---
 
+## Status LEDs
+
+The firmware provides highly optimized, event-driven status LED visual telemetry. 
+
+- **LED1 (GSM / Network Status)**: Reserved for cellular modem status signaling.
+- **LED2 (CAN Status / Activity)**:
+  - **OFF (Dark)**: CAN bus is closed/idle.
+  - **Fast Blinking (100ms)**: Auto-baud scan or search in progress.
+  - **Solid ON**: CAN bus is open and active.
+  - **Flicker (50ms toggle)**: Pin toggles on active transmit/receive activity, and automatically restores to the persistent state (`ON` when open, `OFF` when closed).
+
+If a custom hardware target does not feature status LEDs, they can be completely compiled out to save RAM and CPU (see [Configuration](#configuration)).
+
+---
+
 ## Configuration
 
 All software tuning is centralized in `app_config.h`.
@@ -136,6 +152,7 @@ All software tuning is centralized in `app_config.h`.
 | `CAN_RX_QUEUE_LEN` | `256` | Driver RX queue depth (frames) |
 | `CAN_TX_QUEUE_LEN` | `256` | Driver TX queue depth (frames) |
 | `SLCAN_TX_QUEUE_LEN` | `256` | SLCAN TX queue depth (frames) |
+| `BOARD_HAS_LEDS` | `1` | Enable/disable status LED visual feedback compile-time |
 | `HW_VERSION_STR` | `"1010"` | Hardware version string returned by `V` command |
 | `FW_VERSION_STR` | `"0101"` | Firmware version string returned by `v` command |
 
