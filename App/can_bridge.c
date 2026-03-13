@@ -10,6 +10,7 @@
 #include "usb_serial.h"
 #include "autobaud.h"
 #include "status_led.h"
+#include "modem.h"
 #include "app_config.h"
 #include "FreeRTOS.h"
 #include "task.h"
@@ -34,6 +35,17 @@ static StackType_t can_tx_task_stack[CAN_TX_TASK_STACK_SIZE];
 static TaskHandle_t slcan_task_handle;
 static StaticTask_t slcan_task_struct;
 static StackType_t slcan_task_stack[SLCAN_TASK_STACK_SIZE];
+
+#if BOARD_HAS_MODEM
+/* Modem Task and Queue (Static Allocation) */
+QueueHandle_t net_tx_queue;
+static StaticQueue_t net_tx_queue_struct;
+static uint8_t net_tx_queue_mem[NET_TX_QUEUE_LEN * sizeof(can_frame_t)];
+
+static TaskHandle_t modem_task_handle;
+static StaticTask_t modem_task_struct;
+static StackType_t modem_task_stack[MODEM_TASK_STACK_SIZE];
+#endif
 
 extern CAN_HandleTypeDef hcan1;
 
@@ -76,6 +88,13 @@ static void can_rx_task(void *argument)
                     xTaskNotifyGive(slcan_task_handle);
                 }
             }
+            
+            #if BOARD_HAS_MODEM
+                        /* Forward to modem queue */
+                        if (net_tx_queue != NULL) {
+                            xQueueSend(net_tx_queue, &frame, 0);
+                        }
+            #endif
         }
     }
 }
@@ -240,6 +259,15 @@ void can_bridge_init(void)
     
     slcan_task_handle = xTaskCreateStatic(slcan_task, "SLCAN", SLCAN_TASK_STACK_SIZE, 
                                          NULL, 3, slcan_task_stack, &slcan_task_struct);
+
+#if BOARD_HAS_MODEM
+    /* Create modem queue and task */
+    net_tx_queue = xQueueCreateStatic(NET_TX_QUEUE_LEN, sizeof(can_frame_t), 
+                                      net_tx_queue_mem, &net_tx_queue_struct);
+
+    modem_task_handle = xTaskCreateStatic(modem_task_entry, "MODEM", MODEM_TASK_STACK_SIZE, 
+                                          NULL, 2, modem_task_stack, &modem_task_struct);
+#endif
 }
 
 void can_bridge_notify_tx_complete_from_isr(BaseType_t *pxHigherPriorityTaskWoken)

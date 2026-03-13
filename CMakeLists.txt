@@ -53,6 +53,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     App/slcan.c
     App/can_bridge.c
     App/status_led.c
+    App/modem.c
 )
 
 # Add include paths
