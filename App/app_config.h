@@ -37,7 +37,7 @@
 /* --- Modem Configuration (SIM7600) --- */
 #if BOARD_HAS_MODEM
     #define DEFAULT_MODEM_APN         "internet"
-    #define DEFAULT_MODEM_REMOTE_IP   "34.21.199.152"
+    #define DEFAULT_MODEM_REMOTE_IP   "35.197.154.247"
     #define DEFAULT_MODEM_REMOTE_PORT 1338
     #define DEFAULT_MODEM_LOCAL_PORT  8888
     #define MODEM_AT_BAUDRATE         115200

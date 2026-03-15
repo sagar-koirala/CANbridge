@@ -18,6 +18,7 @@
 #include "main.h"
 #include "status_led.h"
 #include "can_driver.h"
+#include "panda_encode.h"
 #include "usb_serial.h"
 #include <string.h>
 #include <stdio.h>
@@ -222,8 +223,14 @@ static void modem_run_data_mode(void)
 
     while (1) {
         can_frame_t frame;
-        /* Drain incoming CAN frames from queue (to be encoded with Panda in Commit 19) */
-        xQueueReceive(net_tx_queue, &frame, pdMS_TO_TICKS(25));
+        /* Wait for incoming CAN frames with 25ms timeout */
+        if (xQueueReceive(net_tx_queue, &frame, pdMS_TO_TICKS(25)) == pdPASS) {
+            uint8_t pbuf[16];
+            int len = panda_encode_frame(&frame, pbuf, sizeof(pbuf));
+            if (len > 0) {
+                HAL_UART_Transmit(&huart4, pbuf, (uint16_t)len, 10);
+            }
+        }
 
         /* Exit and retry if hardware status is lost OR if a UART error is detected. */
         if (HAL_GPIO_ReadPin(GSM_STAT_GPIO_Port, GSM_STAT_Pin) == GPIO_PIN_RESET ||

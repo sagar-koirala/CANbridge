@@ -54,6 +54,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     App/can_bridge.c
     App/status_led.c
     App/modem.c
+    App/panda_encode.c
 )
 
 # Add include paths
