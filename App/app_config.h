@@ -37,11 +37,27 @@
 /* --- Modem Configuration (SIM7600) --- */
 #if BOARD_HAS_MODEM
     #define DEFAULT_MODEM_APN         "internet"
-    #define DEFAULT_MODEM_REMOTE_IP   "35.197.154.247"
+    #define DEFAULT_MODEM_REMOTE_IP   "34.101.159.238"
     #define DEFAULT_MODEM_REMOTE_PORT 1338
     #define DEFAULT_MODEM_LOCAL_PORT  8888
     #define MODEM_AT_BAUDRATE         115200
+
+    /* 
+     * ATUv1.0 Hardware Limitation — PCB Logic Level Shifter Flaw
+     * 
+     * The hardware logic level shifter on the UART4 RX line (MCU RX ↔ SIM7600 TX)
+     * is electrically unreliable above 115200 baud due to excessive rise-time delays
+     * on the PCB design of ATUv1.0. At high speeds (921600 baud), MCU-side reception
+     * is effectively blind/corrupted.
+     * 
+     * Consequently, in transparent data mode, the modem link operates as a blind, 
+     * asymmetric TX-only stream (CAN ➔ UDP). We suspend circular DMA RX to prevent
+     * noise-induced interrupt storms. Disconnects or modem resets are detected via 
+     * the physical GSM_STAT GPIO pin and UART physical-layer framing/noise errors, 
+     * not via AT-command parsing or response checking.
+     */
     #define MODEM_DATA_BAUDRATE       921600
+    #define MODEM_UDP_FLUSH_BYTES     400
 #endif
 
 #endif /* APP_CONFIG_H */

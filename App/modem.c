@@ -1,9 +1,6 @@
 /**
  * @file modem.c
- * @brief Professional SIM7600 modem driver - FreeRTOS optimized
- * 
- * Owns the state machine for cellular network registration and UDP tunnel 
- * management. Replicates validated legacy timing and hardware logic.
+ * @brief SIM7600 cellular modem driver.
  * @author sagar-koirala
  */
 
@@ -12,87 +9,66 @@
 #if BOARD_HAS_MODEM
 
 #include "app_config.h"
+#include "panda_encode.h"
 #include "FreeRTOS.h"
 #include "task.h"
 #include "queue.h"
 #include "main.h"
 #include "status_led.h"
 #include "can_driver.h"
-#include "panda_encode.h"
-#include "usb_serial.h"
 #include <string.h>
 #include <stdio.h>
 
-/* Dependency Check */
-extern QueueHandle_t net_tx_queue;
-extern UART_HandleTypeDef huart4;
+/* --- Private Variables --- */
 
-/* --- Private Definitions --- */
+/* Saved modular hardware configuration references */
+static modem_hw_config_t cfg;
 
-/* 
- * The following buffers and indices are declared at file scope (static) 
- * rather than local to the task to conserve stack space. Placing these 
- * on the stack would risk overflow during complex HAL or snprintf calls.
- */
+/* Current macro operational state */
+static modem_state_t current_state = MODEM_STATE_OFF;
 
-/* RX: DMA Circular Buffer for hardware interaction */
-#define MODEM_DMA_RX_BUF_SIZE 256
+/* RX: Circular DMA Reception Ring Buffer for AT Command Phase */
+#define MODEM_DMA_RX_BUF_SIZE 512
 static uint8_t modem_dma_rx_buf[MODEM_DMA_RX_BUF_SIZE];
 static uint16_t last_dma_pos = 0;
 
-/* RX: Persistent Response Accumulator for logical parsing */
+/* RX: Persistent Response Accumulator for logical URC parsing */
 #define AT_RSP_BUF_SIZE 1024
 static char at_rsp_buf[AT_RSP_BUF_SIZE];
 static uint16_t at_rsp_idx = 0;
 
-/* System Status Tracking */
-static char modem_state[16] = "INIT";
-
-/* --- Diagnostic API --- */
-
-/**
- * @brief Provide real-time diagnostic status
- * @param buf Output buffer
- * @param bufsize Buffer capacity
- * @return Number of bytes written
- */
-int modem_get_diag(char *buf, size_t bufsize)
-{
-    uint8_t stat = (uint8_t)HAL_GPIO_ReadPin(GSM_STAT_GPIO_Port, GSM_STAT_Pin);
-    return snprintf(buf, bufsize, "STATE=%s,RSP_LEN=%d,STAT=%d,ERR=%02lX", 
-                    modem_state, (int)at_rsp_idx, (int)stat, huart4.ErrorCode);
-}
-
 /* --- Internal Helpers --- */
 
 /**
- * @brief (Re)initialize UART and DMA for specified baud rate
+ * @brief Reinitialize UART and circular DMA for the specified baud rate
  */
 static void modem_uart_dma_reinit(uint32_t baud)
 {
-    HAL_UART_Abort(&huart4);
-    HAL_UART_DeInit(&huart4);
+    if (cfg.huart == NULL) return;
     
-    huart4.Init.BaudRate = baud;
-    huart4.Init.WordLength = UART_WORDLENGTH_8B;
-    huart4.Init.StopBits = UART_STOPBITS_1;
-    huart4.Init.Parity = UART_PARITY_NONE;
-    huart4.Init.Mode = UART_MODE_TX_RX;
-    huart4.Init.HwFlowCtl = UART_HWCONTROL_NONE;
-    huart4.Init.OverSampling = UART_OVERSAMPLING_16;
-    huart4.Init.OneBitSampling = UART_ONE_BIT_SAMPLE_DISABLE;
-    huart4.AdvancedInit.AdvFeatureInit = UART_ADVFEATURE_NO_INIT;
+    HAL_UART_Abort(cfg.huart);
+    HAL_UART_DeInit(cfg.huart);
     
-    HAL_UART_Init(&huart4);
+    cfg.huart->Init.BaudRate = baud;
+    cfg.huart->Init.WordLength = UART_WORDLENGTH_8B;
+    cfg.huart->Init.StopBits = UART_STOPBITS_1;
+    cfg.huart->Init.Parity = UART_PARITY_NONE;
+    cfg.huart->Init.Mode = UART_MODE_TX_RX;
+    cfg.huart->Init.HwFlowCtl = UART_HWCONTROL_NONE;
+    cfg.huart->Init.OverSampling = UART_OVERSAMPLING_16;
+    cfg.huart->Init.OneBitSampling = UART_ONE_BIT_SAMPLE_DISABLE;
+    cfg.huart->AdvancedInit.AdvFeatureInit = UART_ADVFEATURE_NO_INIT;
+    
+    HAL_UART_Init(cfg.huart);
 
-    /* Explicitly clear any stale error flags (FE, NE, ORE) from the ISR register */
-    __HAL_UART_CLEAR_FLAG(&huart4, UART_CLEAR_FEF | UART_CLEAR_NEF | UART_CLEAR_OREF);
+    /* Explicitly clear any stale overrun or noise flags */
+    __HAL_UART_CLEAR_FLAG(cfg.huart, UART_CLEAR_FEF | UART_CLEAR_NEF | UART_CLEAR_OREF);
     
     last_dma_pos = 0;
     at_rsp_idx = 0;
     at_rsp_buf[0] = '\0';
     
-    HAL_UART_Receive_DMA(&huart4, modem_dma_rx_buf, MODEM_DMA_RX_BUF_SIZE);
+    HAL_UART_Receive_DMA(cfg.huart, modem_dma_rx_buf, MODEM_DMA_RX_BUF_SIZE);
 }
 
 /**
@@ -105,22 +81,22 @@ static void modem_clear_rsp(void)
 }
 
 /**
- * @brief Check if target string exists in the current response buffer.
- * Automatically recovers from UART hardware errors.
+ * @brief Non-blocking check for expected strings inside circular DMA buffer
  */
 static bool modem_check(const char *expected)
 {
-    /* Hardware Health Guard: recovers from framing/noise errors common during
-       modem cold boot at AT command baud rate (115200). */
-    if (huart4.ErrorCode != HAL_UART_ERROR_NONE || 
-        huart4.hdmarx == NULL || 
-        huart4.hdmarx->State != HAL_DMA_STATE_BUSY) {
-        modem_uart_dma_reinit(huart4.Init.BaudRate);
+    if (cfg.huart == NULL) return false;
+    
+    /* Auto-recovers from any UART framing or noise errors common during cold boots */
+    if (cfg.huart->ErrorCode != HAL_UART_ERROR_NONE || 
+        cfg.huart->hdmarx == NULL || 
+        cfg.huart->hdmarx->State != HAL_DMA_STATE_BUSY) {
+        modem_uart_dma_reinit(cfg.huart->Init.BaudRate);
         return false;
     }
 
-    /* Update Accumulator from DMA */
-    uint16_t current_pos = MODEM_DMA_RX_BUF_SIZE - (uint16_t)__HAL_DMA_GET_COUNTER(huart4.hdmarx);
+    /* Update Accumulator from Circular DMA Ring */
+    uint16_t current_pos = MODEM_DMA_RX_BUF_SIZE - (uint16_t)__HAL_DMA_GET_COUNTER(cfg.huart->hdmarx);
     
     while (last_dma_pos != current_pos) {
         uint8_t c = modem_dma_rx_buf[last_dma_pos];
@@ -130,7 +106,7 @@ static bool modem_check(const char *expected)
             at_rsp_buf[at_rsp_idx++] = (char)c;
             at_rsp_buf[at_rsp_idx] = '\0';
         } else {
-            /* Slide window: Keep last 512 bytes to prevent string splitting */
+            /* Slide window to keep last 512 bytes */
             memmove(at_rsp_buf, at_rsp_buf + 512, 512);
             at_rsp_idx = 512;
             at_rsp_buf[at_rsp_idx++] = (char)c;
@@ -142,7 +118,7 @@ static bool modem_check(const char *expected)
 }
 
 /**
- * @brief Non-blocking wait for a specific response string
+ * @brief Periodically polls the DMA buffer for expected strings up to timeout_ms
  */
 static bool modem_wait(const char *expected, uint32_t timeout_ms)
 {
@@ -155,38 +131,34 @@ static bool modem_wait(const char *expected, uint32_t timeout_ms)
 }
 
 /**
- * @brief Send an AT command and clear response buffer
+ * @brief Transmit AT command string over UART
  */
 static void modem_send(const char *cmd)
 {
+    if (cfg.huart == NULL) return;
     modem_clear_rsp();
-    HAL_UART_Transmit(&huart4, (uint8_t*)cmd, (uint16_t)strlen(cmd), 1000);
+    HAL_UART_Transmit(cfg.huart, (uint8_t*)cmd, (uint16_t)strlen(cmd), 1000);
 }
 
 /**
- * @brief Connection Sequence (Validated Legacy Steps)
- * Steps 5–8: Connection, Network, Baud Switch, Tunnel
- * @return true if CONNECTED, false on error
+ * @brief Core connection lifecycle and transition sequences
  */
 static bool modem_connect(void)
 {
     char cmd[128];
 
-    strncpy(modem_state, "ATE0", sizeof(modem_state));
+    current_state = MODEM_STATE_INITIALIZING;
     modem_send("ATE0\r\n"); modem_wait("OK", 1000);
 
-    strncpy(modem_state, "CLOSENET", sizeof(modem_state));
+    current_state = MODEM_STATE_REGISTERING;
+    status_led_set(0, LED_BLINK_FAST);
     modem_send("AT+NETCLOSE\r\n"); modem_wait("OK", 2000);
 
-    strncpy(modem_state, "APN", sizeof(modem_state));
     snprintf(cmd, sizeof(cmd), "AT+CGDCONT=1,\"IP\",\"%s\"\r\n", DEFAULT_MODEM_APN);
     modem_send(cmd); modem_wait("OK", 1000);
 
-    strncpy(modem_state, "CIPMODE", sizeof(modem_state));
     modem_send("AT+CIPMODE=1\r\n"); modem_wait("OK", 1000);
 
-    /* 6. Network Registration */
-    strncpy(modem_state, "NETOPEN", sizeof(modem_state));
     modem_send("AT+NETOPEN\r\n");
     if (!modem_wait("+NETOPEN: 0", 15000)) {
         modem_send("AT+NETOPEN?\r\n");
@@ -195,16 +167,16 @@ static bool modem_connect(void)
         }
     }
 
-    /* 7. Baud rate switch for high-speed data mode */
-    strncpy(modem_state, "SETBAUD", sizeof(modem_state));
-    snprintf(cmd, sizeof(cmd), "AT+IPR=%d\r\n", MODEM_DATA_BAUDRATE);
+    /* Upgrades physical speed temporarily (reverts to default 115200 on modem power-cycle) */
+    snprintf(cmd, sizeof(cmd), "AT+IPREX=%d\r\n", MODEM_DATA_BAUDRATE);
     modem_send(cmd); modem_wait("OK", 1000);
     
+    /* Reinitialize MCU UART silently to 921600 (RX is blind above 115200 due to shifter flaw) */
     modem_uart_dma_reinit(MODEM_DATA_BAUDRATE);
     vTaskDelay(pdMS_TO_TICKS(500));
 
-    /* 8. UDP Tunnel Opening */
-    strncpy(modem_state, "CIPOPEN", sizeof(modem_state));
+    /* Open the transparent UDP socket connection blindly */
+    current_state = MODEM_STATE_CONNECTING;
     snprintf(cmd, sizeof(cmd), "AT+CIPOPEN=0,\"UDP\",\"%s\",%d,%d\r\n",
                 DEFAULT_MODEM_REMOTE_IP, DEFAULT_MODEM_REMOTE_PORT, DEFAULT_MODEM_LOCAL_PORT);
     modem_send(cmd);
@@ -213,93 +185,103 @@ static bool modem_connect(void)
 }
 
 /**
- * @brief High-speed Data Mode Loop
+ * @brief High-speed transparent transmission loop (TX-only)
  */
 static void modem_run_data_mode(void)
 {
-    strncpy(modem_state, "CONNECTED", sizeof(modem_state));
+    current_state = MODEM_STATE_CONNECTED;
     vTaskDelay(pdMS_TO_TICKS(500));
     status_led_set(0, LED_ON);
 
     while (1) {
         can_frame_t frame;
         /* Wait for incoming CAN frames with 25ms timeout */
-        if (xQueueReceive(net_tx_queue, &frame, pdMS_TO_TICKS(25)) == pdPASS) {
+        if (xQueueReceive(cfg.tx_queue, &frame, pdMS_TO_TICKS(25)) == pdPASS) {
             uint8_t pbuf[16];
             int len = panda_encode_frame(&frame, pbuf, sizeof(pbuf));
             if (len > 0) {
-                HAL_UART_Transmit(&huart4, pbuf, (uint16_t)len, 10);
+                HAL_UART_Transmit(cfg.huart, pbuf, (uint16_t)len, 10);
             }
         }
 
         /* Exit and retry if hardware status is lost OR if a UART error is detected. */
-        if (HAL_GPIO_ReadPin(GSM_STAT_GPIO_Port, GSM_STAT_Pin) == GPIO_PIN_RESET ||
-            huart4.ErrorCode != HAL_UART_ERROR_NONE) {
+        if (HAL_GPIO_ReadPin(cfg.stat_port, cfg.stat_pin) == GPIO_PIN_RESET ||
+            (cfg.huart != NULL && cfg.huart->ErrorCode != HAL_UART_ERROR_NONE)) {
             break;
         }
     }
     
-    status_led_set(0, LED_OFF);
+    status_led_set(0, LED_PULSE_ERR);
 }
 
-/* --- Main Task Implementation --- */
+/* --- Public Modular APIs --- */
 
 /**
- * @brief Primary task owning the SIM7600 connection sequence
+ * @brief Initialize modular hardware parameters
+ */
+void modem_init(const modem_hw_config_t *config)
+{
+    if (config != NULL) {
+        cfg = *config;
+    }
+    current_state = MODEM_STATE_OFF;
+}
+
+/**
+ * @brief Background task orchestration thread
  */
 void modem_task_entry(void *argument)
 {
     (void)argument;
     
-    /* 1. Static Power On
-       Pull GSM_RESET High and GSM_FM High to properly power up ATU SIM7600.
-       GSM_PWRKEY is driven LOW to initiate power-on sequence. */
-    HAL_GPIO_WritePin(GSM_RESET_GPIO_Port, GSM_RESET_Pin, GPIO_PIN_SET);
-    HAL_GPIO_WritePin(GSM_FM_GPIO_Port, GSM_FM_Pin, GPIO_PIN_SET);
-    HAL_GPIO_WritePin(GSM_PWRKEY_GPIO_Port, GSM_PWRKEY_Pin, GPIO_PIN_RESET);
+    if (cfg.huart == NULL) {
+        while (1) vTaskDelay(portMAX_DELAY);
+    }
+
+    /* Initial Power-on Sequencing */
+    HAL_GPIO_WritePin(cfg.reset_port, cfg.reset_pin, GPIO_PIN_SET);
+    HAL_GPIO_WritePin(cfg.fm_port, cfg.fm_pin, GPIO_PIN_SET);
+    HAL_GPIO_WritePin(cfg.pwrkey_port, cfg.pwrkey_pin, GPIO_PIN_RESET);
     
     modem_uart_dma_reinit(MODEM_AT_BAUDRATE);
 
     while (1) {
         status_led_set(0, LED_OFF);
-        strncpy(modem_state, "WAITPWR", sizeof(modem_state));
+        current_state = MODEM_STATE_INITIALIZING;
 
-        /* 2. Wait for GSM_STAT to go HIGH (Modem powered on) */
-        while (HAL_GPIO_ReadPin(GSM_STAT_GPIO_Port, GSM_STAT_Pin) == GPIO_PIN_RESET) {
+        /* Wait for GSM_STAT to go HIGH (Modem booted) */
+        while (HAL_GPIO_ReadPin(cfg.stat_port, cfg.stat_pin) == GPIO_PIN_RESET) {
             vTaskDelay(pdMS_TO_TICKS(500));
         }
 
-        strncpy(modem_state, "WAITRDY", sizeof(modem_state));
+        current_state = MODEM_STATE_INITIALIZING;
 
-        /* 3. Wait for Modem to respond or send boot URCs (patient probing) */
+        /* Patiently probe interface until OK or boot URCs are intercepted. */
         bool ready = false;
         while (!ready) {
             modem_send("AT\r\n");
             if (modem_wait("OK", 2000) || modem_check("RDY") || modem_check("SMS DONE")) {
                 ready = true;
             } else {
-                /* If STAT goes low again during probing, restart from top */
-                if (HAL_GPIO_ReadPin(GSM_STAT_GPIO_Port, GSM_STAT_Pin) == GPIO_PIN_RESET) break;
+                if (HAL_GPIO_ReadPin(cfg.stat_port, cfg.stat_pin) == GPIO_PIN_RESET) break;
                 vTaskDelay(pdMS_TO_TICKS(1000));
             }
         }
 
-        if (!ready) continue; /* Restart if STAT went low during probing */
+        if (!ready) continue;
 
-        /* 4. Hardware Settle Delay */
-        strncpy(modem_state, "SETTLE", sizeof(modem_state));
+        current_state = MODEM_STATE_INITIALIZING;
         vTaskDelay(pdMS_TO_TICKS(500));
 
-        /* 5-8. Connection Sequence */
         if (modem_connect()) {
-            /* 9. Data Mode Loop */
             modem_run_data_mode();
         } else {
-            strncpy(modem_state, "ERROR", sizeof(modem_state));
+            current_state = MODEM_STATE_FAULT;
+            status_led_set(0, LED_PULSE_ERR);
             vTaskDelay(pdMS_TO_TICKS(5000));
         }
         
-        /* Cooldown before retry */
+        /* Reset and cooldown at standard AT Baudrate */
         modem_uart_dma_reinit(MODEM_AT_BAUDRATE);
         vTaskDelay(pdMS_TO_TICKS(5000));
     }

@@ -38,7 +38,7 @@ static StackType_t slcan_task_stack[SLCAN_TASK_STACK_SIZE];
 
 #if BOARD_HAS_MODEM
 /* Modem Task and Queue (Static Allocation) */
-QueueHandle_t net_tx_queue;
+static QueueHandle_t net_tx_queue;
 static StaticQueue_t net_tx_queue_struct;
 static uint8_t net_tx_queue_mem[NET_TX_QUEUE_LEN * sizeof(can_frame_t)];
 
@@ -261,9 +261,25 @@ void can_bridge_init(void)
                                          NULL, 3, slcan_task_stack, &slcan_task_struct);
 
 #if BOARD_HAS_MODEM
+    extern UART_HandleTypeDef huart4;
+
     /* Create modem queue and task */
     net_tx_queue = xQueueCreateStatic(NET_TX_QUEUE_LEN, sizeof(can_frame_t), 
                                       net_tx_queue_mem, &net_tx_queue_struct);
+
+    static modem_hw_config_t modem_config;
+    modem_config.huart = &huart4;
+    modem_config.stat_port = GSM_STAT_GPIO_Port;
+    modem_config.stat_pin = GSM_STAT_Pin;
+    modem_config.pwrkey_port = GSM_PWRKEY_GPIO_Port;
+    modem_config.pwrkey_pin = GSM_PWRKEY_Pin;
+    modem_config.reset_port = GSM_RESET_GPIO_Port;
+    modem_config.reset_pin = GSM_RESET_Pin;
+    modem_config.fm_port = GSM_FM_GPIO_Port;
+    modem_config.fm_pin = GSM_FM_Pin;
+    modem_config.tx_queue = net_tx_queue;
+
+    modem_init(&modem_config);
 
     modem_task_handle = xTaskCreateStatic(modem_task_entry, "MODEM", MODEM_TASK_STACK_SIZE, 
                                           NULL, 2, modem_task_stack, &modem_task_struct);
