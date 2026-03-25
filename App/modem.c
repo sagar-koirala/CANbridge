@@ -24,8 +24,29 @@
 /* Saved modular hardware configuration references */
 static modem_hw_config_t cfg;
 
+/* Task handle reference for non-blocking DMA TX notifications */
+static TaskHandle_t modem_task_handle = NULL;
+
 /* Current macro operational state */
 static modem_state_t current_state = MODEM_STATE_OFF;
+
+/* Static diagnostic telemetry drop counter */
+static uint32_t tx_dropped_frames = 0;
+
+/**
+ * @brief HAL Weak Callback: UART Transmission Complete
+ * Wakes up the blocked modem task via direct task notification.
+ */
+void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart)
+{
+    if (cfg.huart != NULL && huart == cfg.huart) {
+        if (modem_task_handle != NULL) {
+            BaseType_t xHigherPriorityTaskWoken = pdFALSE;
+            vTaskNotifyGiveFromISR(modem_task_handle, &xHigherPriorityTaskWoken);
+            portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
+        }
+    }
+}
 
 /* RX: Circular DMA Reception Ring Buffer for AT Command Phase */
 #define MODEM_DMA_RX_BUF_SIZE 512
@@ -36,6 +57,17 @@ static uint16_t last_dma_pos = 0;
 #define AT_RSP_BUF_SIZE 1024
 static char at_rsp_buf[AT_RSP_BUF_SIZE];
 static uint16_t at_rsp_idx = 0;
+
+/* TX: Batching Buffer for cellular efficiency (MTU optimization) 
+ * Headroom of +16 bytes ensures that even if we are 1 byte below the flush 
+ * threshold, we can safely copy one maximum-sized 16-byte Panda frame without overflow.
+ */
+#define MODEM_TX_BATCH_SIZE (MODEM_UDP_FLUSH_BYTES + 16)
+static uint8_t tx_batch_buf[MODEM_TX_BATCH_SIZE];
+static uint16_t tx_batch_idx = 0;
+
+_Static_assert(MODEM_TX_BATCH_SIZE >= (MODEM_UDP_FLUSH_BYTES + 16), 
+               "MODEM_TX_BATCH_SIZE must cover at least one extra frame past the flush threshold");
 
 /* --- Internal Helpers --- */
 
@@ -185,6 +217,29 @@ static bool modem_connect(void)
 }
 
 /**
+ * @brief Flush the accumulated batch buffer immediately over DMA.
+ */
+static void modem_flush_batch(void)
+{
+    if (tx_batch_idx > 0) {
+        if (cfg.huart != NULL) {
+            /* Flush out any old task notifications first */
+            ulTaskNotifyTake(pdTRUE, 0);
+            
+            /* Non-blocking DMA Transmit */
+            if (HAL_UART_Transmit_DMA(cfg.huart, tx_batch_buf, tx_batch_idx) == HAL_OK) {
+                /* Yield CPU and block efficiently until DMA transmission completes (100ms safety timeout) */
+                ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
+            } else {
+                /* Force reinitialization on channel block/lockup */
+                modem_uart_dma_reinit(cfg.huart->Init.BaudRate);
+            }
+        }
+        tx_batch_idx = 0;
+    }
+}
+
+/**
  * @brief High-speed transparent transmission loop (TX-only)
  */
 static void modem_run_data_mode(void)
@@ -193,18 +248,60 @@ static void modem_run_data_mode(void)
     vTaskDelay(pdMS_TO_TICKS(500));
     status_led_set(0, LED_ON);
 
+    /* Suspend RX DMA to prevent interrupt storms/framing errors from high-speed shifter noise */
+    if (cfg.huart != NULL && cfg.huart->hdmarx != NULL) {
+        HAL_UART_DMAStop(cfg.huart);
+    }
+
+    /* Flush out stale frames accumulated in software during 15-second network registration */
+    if (cfg.tx_queue != NULL) {
+        xQueueReset(cfg.tx_queue);
+    }
+
+    tx_batch_idx = 0;
+    uint32_t last_flush_tick = xTaskGetTickCount();
+
     while (1) {
         can_frame_t frame;
-        /* Wait for incoming CAN frames with 25ms timeout */
+        /* Wait up to 25ms for an incoming CAN frame (acts as the idle flush timer) */
         if (xQueueReceive(cfg.tx_queue, &frame, pdMS_TO_TICKS(25)) == pdPASS) {
             uint8_t pbuf[16];
             int len = panda_encode_frame(&frame, pbuf, sizeof(pbuf));
             if (len > 0) {
-                HAL_UART_Transmit(cfg.huart, pbuf, (uint16_t)len, 10);
+                /* If adding this frame would exceed the flush threshold, flush the current batch first! */
+                if ((tx_batch_idx + len) > MODEM_UDP_FLUSH_BYTES) {
+                    modem_flush_batch();
+                    last_flush_tick = xTaskGetTickCount();
+                }
+
+                /* Append to batch if space is available (always true unless frame > buffer size) */
+                if ((tx_batch_idx + len) <= MODEM_TX_BATCH_SIZE) {
+                    memcpy(&tx_batch_buf[tx_batch_idx], pbuf, len);
+                    tx_batch_idx += (uint16_t)len;
+                } else {
+                    tx_dropped_frames++;
+                    status_led_set(0, LED_TOGGLE_ONCE); /* Diagnostic LED indication of drop */
+                }
             }
         }
 
-        /* Exit and retry if hardware status is lost OR if a UART error is detected. */
+        uint32_t now = xTaskGetTickCount();
+        /* Flush the batch buffer if we have data AND either the MTU limit is reached or 25ms has elapsed */
+        if (tx_batch_idx > 0) {
+            if (tx_batch_idx >= MODEM_UDP_FLUSH_BYTES || (now - last_flush_tick) >= pdMS_TO_TICKS(25)) {
+                modem_flush_batch();
+                last_flush_tick = now;
+            }
+        }
+
+        /* 
+         * Exit / Recovery Condition:
+         * 1. GSM_STAT GPIO pin drops low (modem reset).
+         * 2. huart->ErrorCode becomes non-zero. 
+         *    Since RX DMA is suspended, any transient signals or line noise preceding 
+         *    a modem hardware reset will trigger a UART Noise/Framing/Overrun error. 
+         *    We intercept this immediately to break and reinitialize at 115200 baud.
+         */
         if (HAL_GPIO_ReadPin(cfg.stat_port, cfg.stat_pin) == GPIO_PIN_RESET ||
             (cfg.huart != NULL && cfg.huart->ErrorCode != HAL_UART_ERROR_NONE)) {
             break;
@@ -225,6 +322,7 @@ void modem_init(const modem_hw_config_t *config)
         cfg = *config;
     }
     current_state = MODEM_STATE_OFF;
+    tx_dropped_frames = 0;
 }
 
 /**
@@ -233,6 +331,9 @@ void modem_init(const modem_hw_config_t *config)
 void modem_task_entry(void *argument)
 {
     (void)argument;
+    
+    /* Dynamically fetch task handle for DMA TX interrupts */
+    modem_task_handle = xTaskGetCurrentTaskHandle();
     
     if (cfg.huart == NULL) {
         while (1) vTaskDelay(portMAX_DELAY);
@@ -256,19 +357,47 @@ void modem_task_entry(void *argument)
 
         current_state = MODEM_STATE_INITIALIZING;
 
-        /* Patiently probe interface until OK or boot URCs are intercepted. */
+        /* Patiently probe interface until OK or boot URCs are intercepted.
+         * Auto-baud synchronization: In case the MCU resets but the modem remains powered
+         * at 921600 baud, we probe at 115200 first, and switch to 921600 if probing fails.
+         * If the modem is found running at 921600, we command it to revert to 115200 for
+         * reliable, error-free command parsing during the registration phase. */
         bool ready = false;
+        uint32_t probe_baud = MODEM_AT_BAUDRATE;
+        int attempts = 0;
+
         while (!ready) {
             modem_send("AT\r\n");
-            if (modem_wait("OK", 2000) || modem_check("RDY") || modem_check("SMS DONE")) {
+            if (modem_wait("OK", 1000) || modem_check("RDY") || modem_check("SMS DONE")) {
                 ready = true;
             } else {
+                attempts++;
+                if (attempts >= 3) {
+                    /* Alternatingly scan bauds to synchronize with desynced modem */
+                    probe_baud = (probe_baud == MODEM_AT_BAUDRATE) ? MODEM_DATA_BAUDRATE : MODEM_AT_BAUDRATE;
+                    modem_uart_dma_reinit(probe_baud);
+                    attempts = 0;
+                }
+
                 if (HAL_GPIO_ReadPin(cfg.stat_port, cfg.stat_pin) == GPIO_PIN_RESET) break;
-                vTaskDelay(pdMS_TO_TICKS(1000));
+                vTaskDelay(pdMS_TO_TICKS(500));
             }
         }
 
         if (!ready) continue;
+
+        /* If we synchronized at the high data rate, revert the modem back to the safe, 
+         * level-shifter compliant 115200 baud for robust PDP context negotiation. */
+        if (probe_baud == MODEM_DATA_BAUDRATE) {
+            modem_send("AT+IPREX=115200\r\n");
+            vTaskDelay(pdMS_TO_TICKS(100));
+            modem_uart_dma_reinit(MODEM_AT_BAUDRATE);
+            vTaskDelay(pdMS_TO_TICKS(100));
+            
+            /* Probe one final time at 115200 to guarantee clean lock */
+            modem_send("AT\r\n");
+            modem_wait("OK", 1000);
+        }
 
         current_state = MODEM_STATE_INITIALIZING;
         vTaskDelay(pdMS_TO_TICKS(500));
