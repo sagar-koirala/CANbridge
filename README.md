@@ -1,19 +1,20 @@
 # CANbridge
 
-FreeRTOS firmware for an STM32-based USB-to-CAN adapter implementing the SLCAN (Lawicel) protocol. Presents as a USB CDC virtual COM port — no custom driver required on any OS.
+FreeRTOS firmware for an STM32 USB-to-CAN SLCAN bridge with optional cellular telemetry.
 
-Developed for the **[ATUv1.0](https://github.com/sagar-koirala/Atlas-Telemetry-Unit)** board (STM32L476), but the application layers are hardware-independent. See [Porting & CubeMX Integration](#porting--cubemx-integration).
+Developed for the **[ATUv1.0](https://github.com/sagar-koirala/Atlas-Telemetry-Unit)** board (STM32L476), but designed with hardware-independent application layers. See [Porting & CubeMX Integration](#porting--cubemx-integration).
 
 ---
 
 ## Features
 
-- SLCAN (Lawicel) protocol — compatible with python-can, SavvyCAN, BUSMASTER, and others
-- Optional boot-time autobaud rate detection
-- Normal, listen-only, and loopback modes
-- Extended frames (29-bit) and RTR support
-- Optional millisecond timestamping (`Z1`)
-- Fully static FreeRTOS allocation — no heap usage
+- **USB CDC Virtual COM Port:** Native compatibility with standard SLCAN (Lawicel) tools like `python-can`, SavvyCAN, and BUSMASTER.
+- **Optional Cellular Telemetry:** Streams CAN frames over a UDP socket using a SIM7600 modem.
+- **Modular Design:** Cellular telemetry is completely optional. Set `BOARD_HAS_MODEM` to `0` in `app_config.h` to fully compile out all modem drivers, queues, and FreeRTOS tasks to run as a dedicated, lightweight USB-to-CAN bridge.
+- **Auto-Baud Detection:** Automatically detects active CAN bus bitrates on startup.
+- **Data Batching & DMA:** Uses DMA for non-blocking UART transmissions and batches packets to optimize network usage.
+- **Modem Resync & LED Signals:** Automatically synchronizes baud rates with the modem on boot to prevent desyncs and provides simple, clear status LED feedback.
+- **Fully Static Memory:** 100% statically allocated FreeRTOS resources—no dynamic heap usage.
 
 ---
 
@@ -30,12 +31,14 @@ CANbridge/
 ├── STM32L476XX_FLASH.ld        CubeMX-generated
 │
 ├── App/                        ← Main application directory
-│   ├── app_config.h            Compile-time configuration (bitrates, queue depths, stack sizes)
+│   ├── app_config.h            Compile-time configuration (bitrates, APN/IP parameters, stack sizes)
 │   ├── autobaud.c/h            Blocking bitrate scan in listen-only mode
 │   ├── can_bridge.c/h          FreeRTOS task creation and orchestration
 │   ├── can_driver.c/h          bxCAN HAL wrapper with FreeRTOS queue integration
 │   ├── can_timing.c/h          Bit-timing parameter calculator (any APB1 frequency)
 │   ├── slcan.c/h               SLCAN protocol parser and encoder
+│   ├── modem.c/h               SIM7600 cellular modem driver and high-speed data loop
+│   ├── panda_encode.c/h        comma.ai 16-byte packed Panda binary frame encoder
 │   ├── usb_serial.c/h          USB CDC ring-buffer isolation layer
 │   └── util_ringbuffer.c/h     SPSC byte ring buffer
 │
@@ -53,14 +56,15 @@ CANbridge/
 
 ## Architecture
 
-Four statically allocated FreeRTOS tasks and three static communication queues orchestrate data flow:
+Five statically allocated FreeRTOS tasks and four static communication queues orchestrate data flow:
 
 ### Task Model
 | Task | Priority | Role |
 |---|---|---|
-| `CAN_RX` | 4 | Pulls frames from the Driver RX Queue and forwards them to the SLCAN TX Queue |
+| `CAN_RX` | 4 | Pulls frames from bxCAN driver and forwards them to SLCAN and Modem queues |
 | `CAN_TX` | 4 | Drains the Driver TX Queue and feeds them directly into bxCAN hardware mailboxes |
-| `SLCAN` | 3 | Handles USB CDC character parsing, command decoding, frame formatting, and boot-time auto-baud |
+| `SLCAN` | 3 | Handles USB CDC character parsing, command decoding, and frame formatting |
+| `MODEM` | 2 | Manages cellular modem power sequencing, auto-baud resync, registration, socket, and batching |
 | `LED` | 1 | Manages system status and CAN activity LED feedback patterns |
 
 ### Data Flow Architecture
@@ -75,12 +79,21 @@ The data pipelines operate asynchronously across thread-safe static queues to gu
   5. **`CAN_TX` Task** drains the queue and populates the **bxCAN Hardware Mailboxes** as they become available.
   6. bxCAN peripheral transmits the frames onto the physical **CAN Bus**.
 
-- **Data Reception (CAN Bus ➔ Host):**
+- **Data Reception & Local Bridging (CAN Bus ➔ USB CDC):**
   1. Incoming frames on the **CAN Bus** trigger the **bxCAN RX FIFO0** interrupt.
   2. The ISR extracts the frame and pushes it to the thread-safe **Driver RX Queue**.
   3. **`CAN_RX` Task** drains the queue and forwards frames to the **SLCAN TX Queue**.
   4. **`SLCAN` Task** formats the frames into Lawicel-compliant ASCII strings and writes them to the `usb_serial` TX Ring Buffer.
   5. The USB CDC peripheral transmits data from the ring buffer back to the **USB Host**.
+
+- **Asymmetric Cellular Telemetry Pipeline (CAN Bus ➔ Remote UDP Server):**
+  1. Incoming frames on the **CAN Bus** trigger the `CAN_RX` task.
+  2. The `CAN_RX` task forwards the frame to the thread-safe **Modem TX Queue** (`net_tx_queue`).
+  3. **`MODEM` Task** drains the queue and serializes CAN frames into packed **16-byte Panda binary frames**.
+  4. Encodings are batched into `tx_batch_buf` (416-byte maximum capacity).
+  5. If the batch reaches the `MODEM_UDP_FLUSH_BYTES` limit (400 bytes) OR if a 25ms timeout expires, a preemptive transmission is initiated.
+  6. The batch is dispatched via a non-blocking **UART4 DMA TX** channel to the SIM7600 cellular modem, and the `MODEM` task yields CPU execution efficiently using direct task notifications.
+  7. The SIM7600 modem streams the UDP packet blindly at **921600 baud** through the cellular network to the **Remote UDP Server**.
 
 ---
 
@@ -129,14 +142,16 @@ With `CAN_SCAN_ENABLED 1` in configuration, the firmware sweeps all supported bi
 
 The firmware provides highly optimized, event-driven status LED visual telemetry. 
 
-- **LED1 (GSM / Network Status)**: Reserved for cellular modem status signaling.
+- **LED1 (Cellular & Network Status)**:
+  - **OFF (Dark)**: Power-on sequencing, re-probing, or auto-baud synchronization in progress.
+  - **Fast Blinking (100ms)**: Active GSM network registration, APN attachment, or UDP tunnel negotiation.
+  - **Solid ON**: Socket connected, transparent high-speed telemetry streaming active.
+  - **Triple-Pulse Heartbeat (Heartbeat flash + pause)**: Connection dropped, UDP socket failure, or data mode fault cooldown.
 - **LED2 (CAN Status / Activity)**:
   - **OFF (Dark)**: CAN bus is closed/idle.
   - **Fast Blinking (100ms)**: Auto-baud scan or search in progress.
   - **Solid ON**: CAN bus is open and active.
   - **Flicker (50ms toggle)**: Pin toggles on active transmit/receive activity, and automatically restores to the persistent state (`ON` when open, `OFF` when closed).
-
-If a custom hardware target does not feature status LEDs, they can be completely compiled out to save RAM and CPU (see [Configuration](#configuration)).
 
 ---
 
@@ -149,14 +164,31 @@ All software tuning is centralized in `app_config.h`.
 | `CAN_SCAN_ENABLED` | `1` | Enable/disable boot-time auto-baud sweep |
 | `CAN_SCAN_DWELL_MS` | `300` | Passive listening time (ms) spent per bitrate during scan |
 | `DEFAULT_CAN_BITRATE` | `CAN_BITRATE_250K` | Default bitrate if an `O` command is received without prior `Sn` setup |
-| `CAN_RX_QUEUE_LEN` | `256` | Driver RX queue depth (frames) |
-| `CAN_TX_QUEUE_LEN` | `256` | Driver TX queue depth (frames) |
-| `SLCAN_TX_QUEUE_LEN` | `256` | SLCAN TX queue depth (frames) |
+| `CAN_RX_QUEUE_LEN` | `512` | Driver RX queue depth (frames) |
+| `CAN_TX_QUEUE_LEN` | `512` | Driver TX queue depth (frames) |
+| `SLCAN_TX_QUEUE_LEN` | `512` | SLCAN TX queue depth (frames) |
+| `NET_TX_QUEUE_LEN` | `64` | Cellular telemetry queue depth (frames) |
 | `BOARD_HAS_LEDS` | `1` | Enable/disable status LED visual feedback compile-time |
+| `DEFAULT_MODEM_APN` | `"internet"` | Context APN for cellular network registration |
+| `DEFAULT_MODEM_REMOTE_IP` | `"35.197.154.247"` | Target server destination IP address for UDP streaming |
+| `DEFAULT_MODEM_REMOTE_PORT`| `1338` | Destination port for UDP streaming |
+| `MODEM_AT_BAUDRATE` | `115200` | Baud rate for AT command configuration phase |
+| `MODEM_DATA_BAUDRATE` | `921600` | Baud rate for high-speed transparent data streaming |
+| `MODEM_UDP_FLUSH_BYTES` | `400` | MTU batching size threshold (bytes) before flushing |
 | `HW_VERSION_STR` | `"1010"` | Hardware version string returned by `V` command |
 | `FW_VERSION_STR` | `"0101"` | Firmware version string returned by `v` command |
 
 *USB ring-buffer sizes are defined in `usb_serial.c` (`USB_RX_BUF_SIZE = 2048` bytes, `USB_TX_BUF_SIZE = 8192` bytes).*
+
+---
+
+## Dedicated SLCAN Release Tag
+
+If you only require the local USB-to-CAN bridge functionality and do not have a cellular modem on your board, you can check out our dedicated, lightweight release tag:
+```bash
+git checkout slcan-only
+```
+Alternatively, you can run the `master` branch and simply set `BOARD_HAS_MODEM` to `0` in `app_config.h` to cleanly compile out the cellular modules.
 
 ---
 
