@@ -11,7 +11,7 @@ Developed for the **[ATUv1.0](https://github.com/sagar-koirala/Atlas-Telemetry-U
 - **USB CDC Virtual COM Port:** Native compatibility with standard SLCAN (Lawicel) tools like `python-can`, SavvyCAN, and BUSMASTER.
 - **Optional Cellular Telemetry:** Streams CAN frames over a UDP socket using a SIM7600 modem.
 - **Modular Design:** Cellular telemetry is completely optional. Set `BOARD_HAS_MODEM` to `0` in `app_config.h` to fully compile out all modem drivers, queues, and FreeRTOS tasks to run as a dedicated, lightweight USB-to-CAN bridge.
-- **Auto-Baud Detection:** Automatically detects active CAN bus bitrates on startup.
+- **Auto-Baud Detection:** Sweeps all 9 supported bitrates (500K → 250K → 125K → 1M → 100K → 50K → 20K → 10K → 800K) in listen-only mode on startup or via custom `A` command to automatically lock onto active bus traffic.
 - **Data Batching & DMA:** Uses DMA for non-blocking UART transmissions and batches packets to optimize network usage.
 - **Modem Resync & LED Signals:** Automatically synchronizes baud rates with the modem on boot to prevent desyncs and provides simple, clear status LED feedback.
 - **Fully Static Memory:** 100% statically allocated FreeRTOS resources—no dynamic heap usage.
@@ -126,15 +126,24 @@ The data pipelines operate asynchronously across thread-safe static queues to gu
 |---|---|
 | `A` | Trigger an on-demand synchronous passive auto-baud scan (channel must be closed). Scans active traffic across all 9 supported bitrates. Returns `An\r` (where `n` is the detected bitrate code `0`-`8`) on success, or NACK (`\x07`) if no active bus bitrate is found. |
 
----
+### Unified Configuration Interface ($CONFIG)
 
-## Auto-Baud Detection
+The firmware features a single, unified configuration and control namespace (`$CONFIG`) utilizing standard space-separated, bash-style CLI arguments. Changes can be updated in memory, read back in a clean shell format, and committed persistently to internal Flash NVS.
 
-With `CAN_SCAN_ENABLED 1` in configuration, the firmware sweeps all supported bitrates in listen-only mode on startup, automatically opening the channel when a valid frame is detected. 
+| Argument | Syntax / Values | Description |
+|---|---|---|
+| *None* | `$CONFIG` | Reads and prints the current active runtime configuration from memory. |
+| `--apn` | `--apn=internet` | Updates Cellular Context APN string in memory (max 31 chars). |
+| `--ip` | `--ip=34.101.176.84` | Updates Remote UDP Server IP/Domain string in memory (max 63 chars). |
+| `--rport` | `--rport=1338` | Updates Remote target UDP port in memory. |
+| `--lport` | `--lport=8888` | Updates Local modem source UDP port in memory. |
+| `--auto` | `--auto=0\|1` | Configures cellular bridge auto-connect on boot (`1` = auto, `0` = off/disabled). |
+| `--canscan` | `--canscan=0\|1` | Configures CAN boot-time auto-scanning (`1` = scan, `0` = start with default speed). |
+| `--canbaud` | `--canbaud=0..8` | Sets default CAN bitrate index (`0`–`8`, matching standard Lawicel index). |
+| `--save` | `--save` | Commits all active memory settings persistently to the STM32 Flash NVS page. |
+| `--reset` | `--reset` | Reverts all settings in memory back to compile-time defaults. |
 
-- **Scan Order:** 500K → 250K → 125K → 1M → 100K → 50K → 20K → 10K → 800K.
-- **Dwell Time:** Worst-case scan time is `9 × CAN_SCAN_DWELL_MS` (default: 2.7 s on a silent bus).
-- **USB RX Flush:** Any USB characters sent by the host during the scan are discarded upon completion to prevent stale queued commands from corrupting the auto-opened state.
+*Multiple arguments can be combined and executed in a single command line (e.g. `$CONFIG --apn=hologram --auto=0 --save` which updates settings in memory, commits them to Flash NVS, and returns `$OK\r\n` on success).*
 
 ---
 
@@ -228,6 +237,8 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     App/autobaud.c
     App/slcan.c
     App/can_bridge.c
+    App/nvs.c
+    App/app_cmd.c
 )
 
 # Add App include directories

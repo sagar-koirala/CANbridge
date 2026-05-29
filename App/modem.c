@@ -178,6 +178,8 @@ static void modem_send(const char *cmd)
 static bool modem_connect(void)
 {
     char cmd[128];
+    const nvs_config_t *app_cfg = cfg.nvs_cfg;
+    if (app_cfg == NULL) return false;
 
     current_state = MODEM_STATE_INITIALIZING;
     modem_send("ATE0\r\n"); modem_wait("OK", 1000);
@@ -186,7 +188,7 @@ static bool modem_connect(void)
     status_led_set(0, LED_BLINK_FAST);
     modem_send("AT+NETCLOSE\r\n"); modem_wait("OK", 2000);
 
-    snprintf(cmd, sizeof(cmd), "AT+CGDCONT=1,\"IP\",\"%s\"\r\n", DEFAULT_MODEM_APN);
+    snprintf(cmd, sizeof(cmd), "AT+CGDCONT=1,\"IP\",\"%s\"\r\n", app_cfg->apn);
     modem_send(cmd); modem_wait("OK", 1000);
 
     modem_send("AT+CIPMODE=1\r\n"); modem_wait("OK", 1000);
@@ -210,7 +212,7 @@ static bool modem_connect(void)
     /* Open the transparent UDP socket connection blindly */
     current_state = MODEM_STATE_CONNECTING;
     snprintf(cmd, sizeof(cmd), "AT+CIPOPEN=0,\"UDP\",\"%s\",%d,%d\r\n",
-                DEFAULT_MODEM_REMOTE_IP, DEFAULT_MODEM_REMOTE_PORT, DEFAULT_MODEM_LOCAL_PORT);
+                app_cfg->remote_ip, app_cfg->remote_port, app_cfg->local_port);
     modem_send(cmd);
     
     return modem_wait("CONNECT", 5000);
@@ -337,6 +339,16 @@ void modem_task_entry(void *argument)
     
     if (cfg.huart == NULL) {
         while (1) vTaskDelay(portMAX_DELAY);
+    }
+
+    /* Wait briefly for configurations to load from NVS */
+    vTaskDelay(pdMS_TO_TICKS(50));
+    const nvs_config_t *app_cfg = cfg.nvs_cfg;
+    if (app_cfg != NULL && app_cfg->modem_auto_connect == 0) {
+        /* Auto-connect is disabled: Block the task indefinitely and do nothing! */
+        while (1) {
+            vTaskDelay(portMAX_DELAY);
+        }
     }
 
     /* Initial Power-on Sequencing */

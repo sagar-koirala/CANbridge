@@ -13,6 +13,9 @@
 #include "queue.h"
 #include <stddef.h>
 #include <stdint.h>
+#include <stdbool.h>
+
+#include "nvs.h"
 
 #if BOARD_HAS_MODEM
 
@@ -42,6 +45,7 @@ typedef struct {
     GPIO_TypeDef *fm_port;
     uint16_t fm_pin;
     QueueHandle_t tx_queue;
+    const nvs_config_t *nvs_cfg; /*!< Pointer to active configuration store */
 } modem_hw_config_t;
 
 /**

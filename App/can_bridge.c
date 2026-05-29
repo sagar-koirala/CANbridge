@@ -12,11 +12,25 @@
 #include "status_led.h"
 #include "modem.h"
 #include "app_config.h"
+#include "app_cmd.h"
 #include "FreeRTOS.h"
 #include "task.h"
 #include "queue.h"
 #include "main.h"
 #include <string.h>
+
+/* Global persistent configuration store */
+static nvs_config_t global_config;
+
+const nvs_config_t* can_bridge_get_config(void)
+{
+    return &global_config;
+}
+
+nvs_config_t* can_bridge_get_mutable_config(void)
+{
+    return &global_config;
+}
 
 /* Queues (Static Allocation) */
 static QueueHandle_t slcan_tx_queue;
@@ -182,33 +196,35 @@ static void slcan_task(void *argument)
     can_frame_t frame;
     char slcan_buf[32];
 
-#if CAN_SCAN_ENABLED
     /* Allow the FreeRTOS scheduler to fully settle and all tasks to reach 
-     * their respective blocking points before initiating the boot-time sweep. */
+     * their respective blocking points before initiating boot-time setup. */
     vTaskDelay(pdMS_TO_TICKS(10));
 
-    /* Boot-time auto-scan and auto-open */
-    can_bitrate_t detected = execute_autobaud_scan();
-    if (detected != CAN_BITRATE_UNKNOWN) {
-        if (can_driver_configure(detected, CAN_OPMODE_NORMAL) == 0 &&
-            can_driver_start() == 0) {
-            slcan_set_state(SLCAN_STATE_OPEN);
-            status_led_set(1, LED_ON); /* Solid ON when open */
+    if (global_config.can_scan_enabled) {
+        /* Boot-time auto-scan and auto-open */
+        can_bitrate_t detected = execute_autobaud_scan();
+        if (detected != CAN_BITRATE_UNKNOWN) {
+            if (can_driver_configure(detected, CAN_OPMODE_NORMAL) == 0 &&
+                can_driver_start() == 0) {
+                slcan_set_state(SLCAN_STATE_OPEN);
+                status_led_set(1, LED_ON); /* Solid ON when open */
+            }
         }
-    }
 
-    /* Discard any bytes that arrived in the USB RX ring buffer during the scan.
-     * The scan can take up to ~900ms; a host tool may have sent commands (e.g. 
-     * S5\r, O\r, C\r) while waiting. Processing them now against the 
-     * auto-detected/auto-opened state would corrupt it (e.g. a stale C would 
-     * silently close the channel we just opened). */
-    { uint8_t discard; while (usb_serial_read(&discard) == 0) {} }
-#endif
+        /* Discard any bytes that arrived in the USB RX ring buffer during the scan. */
+        { uint8_t discard; while (usb_serial_read(&discard) == 0) {} }
+    } else {
+        /* If auto-scan is disabled, boot in standard closed SLCAN state with LED off */
+        slcan_set_state(SLCAN_STATE_CLOSED);
+        status_led_set(1, LED_OFF);
+    }
 
     while (1) {
         /* 1. Process all available bytes from USB serial */
         while (usb_serial_read(&c) == 0) {
-            slcan_process_byte(c);
+            if (!app_cmd_process_byte(c)) {
+                slcan_process_byte(c);
+            }
         }
 
         /* 2. Process all CAN frames pending for SLCAN encoding */
@@ -233,6 +249,9 @@ static void usb_rx_notify_handler(void *pxHigherPriorityTaskWoken)
 
 void can_bridge_init(void)
 {
+    /* Load configuration from Non-Volatile Storage (NVS) */
+    nvs_load_config(&global_config);
+
     /* 1. Initialize drivers and SLCAN logic */
     can_driver_init();
     usb_serial_init();
@@ -245,6 +264,7 @@ void can_bridge_init(void)
     slcan_init(usb_serial_write);
     slcan_set_pre_open_callback(pre_open_hook);
     slcan_set_autobaud_callback(execute_autobaud_scan);
+    slcan_set_bitrate((can_bitrate_t)global_config.can_bitrate);
 
     /* 2. Create internal queues */
     slcan_tx_queue = xQueueCreateStatic(SLCAN_TX_QUEUE_LEN, sizeof(can_frame_t), 
@@ -278,6 +298,7 @@ void can_bridge_init(void)
     modem_config.fm_port = GSM_FM_GPIO_Port;
     modem_config.fm_pin = GSM_FM_Pin;
     modem_config.tx_queue = net_tx_queue;
+    modem_config.nvs_cfg = &global_config;
 
     modem_init(&modem_config);
 
